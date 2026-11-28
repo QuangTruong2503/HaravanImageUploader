@@ -1,0 +1,15 @@
+{
+  "name": "haravan-image-uploader",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Công cụ desktop/web cục bộ tự động upload hàng loạt ảnh lên Haravan Files bằng Playwright",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test tests/uploader.test.mjs tests/organizer.test.mjs"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "playwright": "^1.59.1"
+  }
+}

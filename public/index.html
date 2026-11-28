@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Haravan Image Uploader</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">↑</div>
+        <div>
+          <h1>Haravan Image Uploader</h1>
+          <p>Quét lọc thư mục ảnh, đổi tên qua Excel & tự động tải hàng loạt lên Haravan Files</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="connection-pill" class="conn-pill conn-ok">
+          <span class="dot"></span>
+          <span id="connection-text">Đã kết nối cục bộ</span>
+        </span>
+        <button id="theme-toggle" type="button" class="btn btn-ghost" title="Đổi giao diện Sáng / Tối">
+          Giao diện tối
+        </button>
+      </div>
+    </header>
+
+    <!-- Thanh chuyển đổi Tab làm việc chính -->
+    <nav class="workspace-nav" role="tablist" aria-label="Tab làm việc">
+      <button id="ws-tab-upload" type="button" role="tab" aria-selected="true" class="ws-tab active">
+        <span class="ws-tab-icon" aria-hidden="true">↑</span>
+        <span>Upload Haravan</span>
+      </button>
+      <button id="ws-tab-organizer" type="button" role="tab" aria-selected="false" class="ws-tab">
+        <span class="ws-tab-icon" aria-hidden="true">🗂</span>
+        <span>Lọc &amp; Chia thư mục ảnh</span>
+        <span id="ws-org-badge" class="ws-tab-badge hidden">0</span>
+      </button>
+    </nav>
+
+    <!-- ==================== TAB 1: UPLOAD HARAVAN ==================== -->
+    <div id="workspace-upload" class="workspace-view">
+      <div id="login-alert" class="alert alert-warning hidden" role="alert">
+        <strong>Cần đăng nhập Haravan (NEED_LOGIN):</strong>
+        <span id="login-alert-text">Hãy bấm "Đăng nhập Haravan" để đăng nhập rồi đóng cửa sổ Chrome trước khi tải lên.</span>
+      </div>
+
+      <main class="workspace">
+        <aside class="panel settings-panel" aria-label="Cấu hình upload">
+          <section class="step-section">
+            <span class="step-label">01 / TRANG HARAVAN</span>
+            <h2>Chọn shop cần tải ảnh</h2>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="site-select">Trang Haravan</label>
+                <button id="btn-manage-sites" type="button" class="btn-link">⚙ Quản lý trang</button>
+              </div>
+              <select id="site-select" class="select-input"></select>
+              <div id="site-url-preview" class="url-preview"></div>
+            </div>
+
+            <button id="btn-open-login" type="button" class="btn btn-full">
+              Đăng nhập Haravan
+            </button>
+          </section>
+
+          <section class="step-section">
+            <span class="step-label">02 / THƯ MỤC ẢNH CỤC BỘ</span>
+            <h2>Quét ảnh đệ quy</h2>
+
+            <div class="field">
+              <label for="folder-input">Đường dẫn thư mục ảnh</label>
+              <div class="folder-row">
+                <input id="folder-input" type="text" class="text-input" placeholder="Chọn từ máy hoặc dán đường dẫn..." />
+                <button id="btn-pick-folder" type="button" class="btn">Chọn từ máy</button>
+              </div>
+            </div>
+
+            <button id="btn-scan" type="button" class="btn btn-full" disabled>
+              Quét thư mục
+            </button>
+
+            <div id="scan-summary" class="scan-summary hidden">
+              <div class="scan-grid">
+                <div><strong id="scan-total">0</strong><span>Tổng ảnh</span></div>
+                <div><strong id="scan-uploaded">0</strong><span>Đã tải</span></div>
+                <div><strong id="scan-pending">0</strong><span>Còn lại</span></div>
+              </div>
+              <p id="scan-duplicates" class="duplicate-warn hidden"></p>
+            </div>
+          </section>
+
+          <section class="step-section">
+            <span class="step-label">03 / TÙY CHỌN &amp; CHẠY</span>
+            <h2>Điều khiển batch</h2>
+
+            <div class="field">
+              <label for="batch-size">Số ảnh mỗi batch (khuyến nghị 20–30)</label>
+              <div class="batch-row">
+                <input id="batch-size" type="number" class="number-input" min="1" max="50" value="25" />
+                <span class="hint">ảnh / batch</span>
+              </div>
+            </div>
+
+            <div class="checks">
+              <label class="checkline">
+                <input id="chk-skip" type="checkbox" checked />
+                <span>Bỏ qua ảnh đã tải trước đó (Resume)</span>
+              </label>
+              <label class="checkline">
+                <input id="chk-headless" type="checkbox" />
+                <span>Chạy ẩn trình duyệt (Headless)</span>
+              </label>
+            </div>
+
+            <div class="action-stack">
+              <button id="btn-start" type="button" class="btn btn-primary btn-full" disabled>
+                ▶ Bắt đầu tải lên
+              </button>
+              <button id="btn-stop" type="button" class="btn btn-danger btn-full hidden">
+                ■ Dừng an toàn
+              </button>
+              <button id="btn-retry" type="button" class="btn btn-full hidden">
+                ↻ Tải lại các file lỗi (<span id="retry-count">0</span>)
+              </button>
+            </div>
+          </section>
+        </aside>
+
+        <section class="panel main-panel" aria-label="Tiến trình và log">
+          <div class="panel-head">
+            <div>
+              <span class="step-label">TIẾN TRÌNH REALTIME (SSE)</span>
+              <h2>Theo dõi &amp; Link CDN</h2>
+            </div>
+            <div class="head-actions">
+              <span id="job-status-badge" class="badge">Sẵn sàng</span>
+              <button id="btn-export-csv" type="button" class="btn" disabled>Export CSV</button>
+              <button id="btn-export-json" type="button" class="btn" disabled>Export JSON</button>
+            </div>
+          </div>
+
+          <div class="metrics">
+            <div><strong id="m-total">0</strong><span>TỔNG SỐ ẢNH</span></div>
+            <div><strong id="m-uploaded" class="text-success">0</strong><span>THÀNH CÔNG</span></div>
+            <div><strong id="m-failed">0</strong><span>THẤT BẠI</span></div>
+            <div><strong id="m-skipped">0</strong><span>BỎ QUA / ĐÃ TẢI</span></div>
+          </div>
+
+          <div class="progress-wrap">
+            <div class="progress-meta">
+              <span id="progress-batch">Chưa có batch đang chạy · Lịch sử đã lưu: <strong>0</strong> URL</span>
+              <strong id="progress-count">0 / 0 (0%)</strong>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="tab-bar">
+            <div class="tabs" role="tablist">
+              <button id="tab-logs" type="button" role="tab" aria-selected="true" class="tab-btn active">
+                Log realtime (<span id="tab-logs-count">0</span>)
+              </button>
+              <button id="tab-scanned" type="button" role="tab" aria-selected="false" class="tab-btn">
+                Ảnh đã quét (<span id="tab-scanned-count">0</span>)
+              </button>
+            </div>
+            <span class="mono-note">API: /admin/call/com_api/files/media/storage/upload</span>
+          </div>
+
+          <div id="view-logs" class="table-wrap">
+            <div id="logs-empty" class="empty-state">
+              <h3>Log upload realtime sẽ xuất hiện tại đây</h3>
+              <p>Chọn trang Haravan → Chọn thư mục ảnh từ máy → Bấm “Bắt đầu tải lên”.</p>
+            </div>
+            <table id="logs-table" class="data-table hidden">
+              <thead>
+                <tr>
+                  <th>Tên file / Thời gian</th>
+                  <th>Trạng thái</th>
+                  <th>Link CDN / Chi tiết</th>
+                </tr>
+              </thead>
+              <tbody id="logs-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="view-scanned" class="table-wrap hidden">
+            <div id="scanned-empty" class="empty-state">
+              <h3>Chưa có danh sách ảnh đã quét</h3>
+              <p>Bấm “Chọn từ máy” hoặc “Quét thư mục” ở cột bên trái.</p>
+            </div>
+            <table id="scanned-table" class="data-table hidden">
+              <thead>
+                <tr>
+                  <th>Tên ảnh / Thư mục con</th>
+                  <th>Dung lượng</th>
+                  <th>Trạng thái lịch sử</th>
+                </tr>
+              </thead>
+              <tbody id="scanned-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- ==================== TAB 2: LỌC & CHIA THƯ MỤC ẢNH ==================== -->
+    <div id="workspace-organizer" class="workspace-view hidden">
+      <div id="org-validation-alert" class="alert alert-error hidden" role="alert">
+        <div class="alert-row">
+          <div>
+            <strong>Cần xử lý trước khi chạy:</strong>
+            <span id="org-validation-text"></span>
+          </div>
+          <div class="alert-actions">
+            <button id="org-btn-sanitize" type="button" class="btn btn-sm hidden">✨ Làm sạch ký tự lỗi</button>
+            <button id="org-btn-enable-autoresolve" type="button" class="btn btn-sm hidden">Tự thêm hậu tố (2)</button>
+          </div>
+        </div>
+      </div>
+
+      <main class="workspace">
+        <aside class="panel settings-panel" aria-label="Cấu hình lọc và chia thư mục ảnh">
+          <!-- Step 1: Source Parent Folder -->
+          <section class="step-section">
+            <span class="step-label">01 / THƯ MỤC CHA (NGUỒN)</span>
+            <h2>Chọn &amp; quét thư mục con</h2>
+
+            <div class="field">
+              <label for="org-source-input">Đường dẫn thư mục cha</label>
+              <div class="folder-row">
+                <input id="org-source-input" type="text" class="text-input" placeholder="Chọn thư mục cha chứa các folder con..." />
+                <button id="org-btn-pick-source" type="button" class="btn">Chọn từ máy</button>
+              </div>
+            </div>
+
+            <div class="checks checks-compact">
+              <label class="checkline">
+                <input id="org-chk-recursive" type="checkbox" checked />
+                <span>Lấy cả ảnh nằm trong thư mục cháu</span>
+              </label>
+              <label class="checkline">
+                <input id="org-chk-extra-ext" type="checkbox" />
+                <span>Mở rộng định dạng (.bmp, .jfif, .avif, .heic…)</span>
+              </label>
+            </div>
+
+            <button id="org-btn-scan" type="button" class="btn btn-full" disabled>
+              Quét thư mục cha
+            </button>
+
+            <div id="org-scan-summary" class="scan-summary hidden">
+              <div class="scan-grid">
+                <div><strong id="org-sum-valid">0</strong><span>Có ảnh</span></div>
+                <div><strong id="org-sum-empty">0</strong><span>0 ảnh (bỏ)</span></div>
+                <div><strong id="org-sum-images">0</strong><span>Tổng ảnh</span></div>
+              </div>
+              <p id="org-sum-extra" class="duplicate-warn hidden"></p>
+            </div>
+          </section>
+
+          <!-- Step 2: Excel Rename Workflow -->
+          <section class="step-section">
+            <span class="step-label">02 / ĐỔI TÊN QUA EXCEL (ID RIÊNG)</span>
+            <h2>Xuất &amp; nhập Excel đổi tên</h2>
+            <p class="section-desc">
+              Mỗi folder con có một <code>folder_id</code> duy nhất. Xuất Excel để sửa cột <strong>ten_folder_moi</strong> (hỗ trợ công thức Excel, sắp xếp lại dòng) rồi nhập lại để cập nhật chính xác.
+            </p>
+
+            <div class="excel-actions">
+              <button id="org-btn-export-excel" type="button" class="btn btn-full" disabled>
+                📤 Xuất Excel danh sách folder (.xlsx)
+              </button>
+              <button id="org-btn-import-excel" type="button" class="btn btn-full" disabled>
+                📥 Nhập Excel cập nhật tên (.xlsx / .csv)
+              </button>
+              <input id="org-excel-file-input" type="file" accept=".xlsx,.csv" class="hidden" />
+              <button id="org-btn-reset-names" type="button" class="btn btn-ghost btn-full hidden">
+                ↺ Khôi phục tên gốc ban đầu
+              </button>
+            </div>
+
+            <div id="org-import-summary" class="import-summary hidden"></div>
+          </section>
+
+          <!-- Step 3: Output Folder -->
+          <section class="step-section">
+            <span class="step-label">03 / THƯ MỤC LƯU (THAY ĐỔI ĐƯỢC)</span>
+            <h2>Chọn nơi lưu ảnh đã lọc</h2>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="org-output-input">Thư mục đích</label>
+                <button id="org-btn-suggest-output" type="button" class="btn-link" disabled>Gợi ý tự động</button>
+              </div>
+              <div class="folder-row">
+                <input id="org-output-input" type="text" class="text-input" placeholder="Chọn thư mục lưu kết quả..." />
+                <button id="org-btn-pick-output" type="button" class="btn">Chọn nơi lưu</button>
+              </div>
+              <span class="hint">Không được trùng hoặc nằm bên trong thư mục cha nguồn.</span>
+            </div>
+          </section>
+
+          <!-- Step 4: Batch Split Options & Run -->
+          <section class="step-section">
+            <span class="step-label">04 / CHIA NHÓM &amp; THỰC THI</span>
+            <h2>Tùy chọn phân chia</h2>
+
+            <div class="two-col-fields">
+              <div class="field">
+                <label for="org-max-per-group">Tối đa folder / nhóm</label>
+                <input id="org-max-per-group" type="number" class="number-input" style="width: 100%" min="1" max="500" value="25" />
+              </div>
+              <div class="field">
+                <label for="org-group-prefix">Tiền tố nhóm</label>
+                <input id="org-group-prefix" type="text" class="text-input" value="Phan_" placeholder="Phan_" />
+              </div>
+            </div>
+
+            <div class="two-col-fields">
+              <div class="field">
+                <label for="org-sort-by">Thứ tự chia nhóm</label>
+                <select id="org-sort-by" class="select-input">
+                  <option value="newName">Theo tên mới (A→Z)</option>
+                  <option value="sourceName">Theo tên gốc (A→Z)</option>
+                  <option value="excelOrder">Theo thứ tự file Excel</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="org-mode">Thao tác file</label>
+                <select id="org-mode" class="select-input">
+                  <option value="copy">Copy (Giữ file gốc)</option>
+                  <option value="move">Move (Di chuyển)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="org-conflict-mode">Nếu trùng tên file ảnh ở đích</label>
+              <select id="org-conflict-mode" class="select-input">
+                <option value="rename">Tự đổi tên ảnh (vd: anh (2).jpg)</option>
+                <option value="skip">Bỏ qua ảnh đã có</option>
+                <option value="overwrite">Ghi đè ảnh cũ</option>
+              </select>
+            </div>
+
+            <div class="checks checks-compact">
+              <label class="checkline">
+                <input id="org-chk-flatten" type="checkbox" checked />
+                <span>Gom phẳng ảnh trong mỗi folder con</span>
+              </label>
+              <label class="checkline">
+                <input id="org-chk-autoresolve" type="checkbox" />
+                <span>Tự thêm hậu tố (2) nếu trùng tên folder mới</span>
+              </label>
+              <label class="checkline">
+                <input id="org-chk-always-wrap" type="checkbox" />
+                <span>Luôn tạo folder Phan_01 kể cả khi ≤ 25 folder</span>
+              </label>
+            </div>
+
+            <div class="action-stack">
+              <button id="org-btn-start" type="button" class="btn btn-primary btn-full" disabled>
+                ▶ Bắt đầu lọc &amp; chia thư mục
+              </button>
+              <button id="org-btn-stop" type="button" class="btn btn-danger btn-full hidden">
+                ■ Dừng an toàn
+              </button>
+            </div>
+          </section>
+        </aside>
+
+        <!-- Right Panel: Metrics, Progress & Interactive Preview / Logs / Skipped -->
+        <section class="panel main-panel" aria-label="Xem trước và tiến trình lọc ảnh">
+          <div class="panel-head">
+            <div>
+              <span class="step-label">XEM TRƯỚC THÔNG MINH &amp; TIẾN TRÌNH REALTIME</span>
+              <h2>Phân chia thư mục ảnh</h2>
+            </div>
+            <div class="head-actions">
+              <span id="org-status-badge" class="badge">Sẵn sàng</span>
+              <button id="org-btn-open-output" type="button" class="btn" disabled>📂 Mở thư mục lưu</button>
+              <button id="org-btn-send-upload" type="button" class="btn" disabled>⬆ Đưa sang Upload</button>
+              <button id="org-btn-export-report" type="button" class="btn" disabled>Báo cáo CSV</button>
+            </div>
+          </div>
+
+          <div class="metrics">
+            <div><strong id="org-m-folders">0</strong><span>FOLDER CHỌN XỬ LÝ</span></div>
+            <div><strong id="org-m-renamed" class="text-primary">0</strong><span>ĐÃ ĐỔI TÊN</span></div>
+            <div><strong id="org-m-images" class="text-success">0</strong><span>TỔNG ẢNH LẤY</span></div>
+            <div><strong id="org-m-groups">0</strong><span>NHÓM (≤ 25/CHỖ)</span></div>
+          </div>
+
+          <div class="progress-wrap">
+            <div class="progress-meta">
+              <span id="org-progress-label">Chọn thư mục cha để quét &amp; xem trước kế hoạch chia nhóm</span>
+              <strong id="org-progress-count">0 / 0 (0%)</strong>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="org-progress-fill" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="tab-bar">
+            <div class="tabs" role="tablist">
+              <button id="org-tab-preview" type="button" role="tab" aria-selected="true" class="tab-btn active">
+                Cây chia nhóm &amp; Đổi tên (<span id="org-tab-preview-count">0</span>)
+              </button>
+              <button id="org-tab-logs" type="button" role="tab" aria-selected="false" class="tab-btn">
+                Log xử lý (<span id="org-tab-logs-count">0</span>)
+              </button>
+              <button id="org-tab-skipped" type="button" role="tab" aria-selected="false" class="tab-btn">
+                Đã bỏ qua (<span id="org-tab-skipped-count">0</span>)
+              </button>
+            </div>
+            <span id="org-size-estimate" class="mono-note">Dung lượng ước tính: 0 B</span>
+          </div>
+
+          <!-- Sub-view 1: Interactive Group Preview & Inline Rename -->
+          <div id="org-view-preview" class="org-preview-container">
+            <div id="org-preview-toolbar" class="preview-toolbar hidden">
+              <input id="org-search-input" type="search" class="text-input" placeholder="Tìm theo folder_id, tên gốc hoặc tên mới..." />
+              <div class="filter-pills">
+                <button type="button" class="pill-btn active" data-filter="all">Tất cả</button>
+                <button type="button" class="pill-btn" data-filter="renamed">Đã đổi tên</button>
+                <button type="button" class="pill-btn" data-filter="issues">Lỗi / Trùng</button>
+                <button type="button" class="pill-btn" data-filter="skipped">Bỏ chọn</button>
+              </div>
+            </div>
+
+            <div id="org-preview-empty" class="empty-state">
+              <h3>Xem trước cấu trúc chia nhóm &amp; ID đổi tên</h3>
+              <p>Bước 1: Chọn thư mục cha → Bước 2: (Tùy chọn) Xuất Excel sửa tên rồi nhập lại → Bước 3: Bấm “Bắt đầu lọc &amp; chia thư mục”.</p>
+            </div>
+
+            <div id="org-groups-list" class="groups-list hidden"></div>
+          </div>
+
+          <!-- Sub-view 2: Realtime Processing Logs -->
+          <div id="org-view-logs" class="table-wrap hidden">
+            <div id="org-logs-empty" class="empty-state">
+              <h3>Chưa có log xử lý</h3>
+              <p>Tiến trình sao chép/di chuyển ảnh theo từng folder và nhóm sẽ hiển thị realtime tại đây.</p>
+            </div>
+            <table id="org-logs-table" class="data-table hidden">
+              <thead>
+                <tr>
+                  <th>Thư mục / Thời gian</th>
+                  <th>Trạng thái</th>
+                  <th>Chi tiết</th>
+                </tr>
+              </thead>
+              <tbody id="org-logs-tbody"></tbody>
+            </table>
+          </div>
+
+          <!-- Sub-view 3: Skipped Empty Folders & Filtered Extensions -->
+          <div id="org-view-skipped" class="table-wrap hidden">
+            <div id="org-skipped-empty" class="empty-state">
+              <h3>Không có thư mục rỗng hay file rác nào bị bỏ qua</h3>
+              <p>Tất cả thư mục con có ảnh hợp lệ sẽ xuất hiện trong tab Cây chia nhóm.</p>
+            </div>
+            <div id="org-skipped-content" class="skipped-content hidden">
+              <div id="org-skipped-exts" class="skipped-exts"></div>
+              <table id="org-skipped-table" class="data-table hidden">
+                <thead>
+                  <tr>
+                    <th>Tên thư mục con bị bỏ qua</th>
+                    <th>Lý do</th>
+                  </tr>
+                </thead>
+                <tbody id="org-skipped-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <footer id="notice-bar" class="notice-bar" data-tone="info" role="status" aria-live="polite">
+      Chọn trang Haravan hoặc chuyển sang tab “Lọc &amp; Chia thư mục ảnh” để bắt đầu.
+    </footer>
+  </div>
+
+  <!-- Modal quản lý danh sách trang Haravan -->
+  <div id="sites-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sites-modal-title">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h3 id="sites-modal-title">Quản lý danh sách trang Haravan</h3>
+        <button id="btn-close-modal" type="button" class="btn-icon" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="site-form" class="site-form">
+          <div class="site-form-grid">
+            <div class="field">
+              <label for="site-name-input">Tên trang Haravan</label>
+              <input id="site-name-input" type="text" class="text-input" placeholder="Ví dụ: Minh Triết, Himarket..." required />
+            </div>
+            <div class="field">
+              <label for="site-url-input">Haravan Files URL (hoặc tên miền shop)</label>
+              <input id="site-url-input" type="text" class="text-input" placeholder="https://minhtriet-com-vn.myharavan.com/admin/settings/files" required />
+            </div>
+          </div>
+          <div class="site-form-footer">
+            <label class="checkline">
+              <input id="site-default-input" type="checkbox" />
+              <span>Đặt làm trang mặc định</span>
+            </label>
+            <div class="site-form-actions">
+              <button id="btn-cancel-edit" type="button" class="btn hidden">Hủy sửa</button>
+              <button id="btn-save-site" type="submit" class="btn btn-primary">+ Thêm trang</button>
+            </div>
+          </div>
+          <p id="site-form-error" class="error-text hidden" role="alert"></p>
+        </form>
+
+        <div id="sites-list" class="sites-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+node_modules/
+.haravan-profile/
+upload-history.json
+haravan-sites.json
+*.log
