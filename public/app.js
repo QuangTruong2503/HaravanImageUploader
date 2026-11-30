@@ -17,15 +17,23 @@ const STATUS_LABELS = {
 const LEVEL_LABELS = {
   info: 'Thông tin',
   success: 'Thành công',
+  verified: 'Đã xác minh',
   error: 'Thất bại',
   warning: 'Cảnh báo',
   skip: 'Bỏ qua',
+};
+
+const PHASE_LABELS = {
+  verifying: 'Đang đối soát server Haravan…',
+  retrying: 'Đang tự động thử lại…',
+  waiting_network: 'Đang chờ mạng ổn định…',
 };
 
 const $ = (id) => document.getElementById(id);
 
 const state = {
   sites: [],
+  historySummary: null,
   selectedSiteId: '',
   editingSiteId: null,
   scanResult: null,
@@ -97,6 +105,7 @@ function persistSettings() {
       folderPath: $('folder-input').value,
       batchSize: $('batch-size').value,
       skipUploaded: $('chk-skip').checked,
+      autoRetry: $('chk-auto-retry').checked,
       headless: $('chk-headless').checked,
     }));
   } catch {
@@ -126,6 +135,37 @@ async function apiRequest(url, options = {}) {
   return payload;
 }
 
+function getShopOrigin(rawUrl) {
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function getEffectiveHistorySummary() {
+  if (state.job?.historyByShop) {
+    return {
+      totalCount: state.job.totalHistoryCount || 0,
+      byShop: state.job.historyByShop || {},
+      unassigned: state.job.unassignedCdnBuckets || [],
+    };
+  }
+  return state.historySummary || { totalCount: 0, byShop: {}, unassigned: [] };
+}
+
+function getSiteStats(site) {
+  const summary = getEffectiveHistorySummary();
+  const origin = getShopOrigin(site?.url || '');
+  const bucket = summary.byShop?.[origin] || null;
+  return {
+    cdnShopId: site?.cdn_shop_id || bucket?.cdnShopId || null,
+    historyCount: bucket?.count || 0,
+    unassigned: summary.unassigned || [],
+    totalHistoryCount: summary.totalCount || 0,
+  };
+}
+
 function getActiveSite() {
   return state.sites.find((s) => s.id === state.selectedSiteId)
     || state.sites.find((s) => s.is_default)
@@ -133,23 +173,88 @@ function getActiveSite() {
     || { id: '', name: 'Haravan', url: 'https://minhtriet-com-vn.myharavan.com/admin/settings/files' };
 }
 
+function renderSiteMeta() {
+  const active = getActiveSite();
+  const stats = getSiteStats(active);
+  const metaEl = $('site-cdn-meta');
+  if (!metaEl) return;
+
+  if (stats.cdnShopId) {
+    metaEl.className = 'site-cdn-meta site-cdn-linked';
+    metaEl.innerHTML = `Mã CDN: <strong>${escapeHtml(stats.cdnShopId)}</strong> · Lịch sử riêng shop này: <strong>${stats.historyCount.toLocaleString('vi-VN')}</strong> ảnh`;
+  } else if (stats.unassigned.length > 0) {
+    metaEl.className = 'site-cdn-meta site-cdn-warn';
+    metaEl.innerHTML = `Chưa gán mã CDN · Phát hiện <strong>${stats.unassigned.length}</strong> kho lịch sử cũ — mở <strong>Quản lý trang</strong> để gán nhanh hoặc tool sẽ tự nhận diện khi chạy.`;
+  } else {
+    metaEl.className = 'site-cdn-meta';
+    metaEl.innerHTML = `Lịch sử shop này: <strong>${stats.historyCount.toLocaleString('vi-VN')}</strong> ảnh · Mã CDN sẽ tự nhận diện khi kết nối Haravan.`;
+  }
+}
+
 function renderSites() {
   const select = $('site-select');
-  select.innerHTML = state.sites.map((site) => (
-    `<option value="${escapeHtml(site.id)}">${escapeHtml(site.name)}${site.is_default ? ' (Mặc định)' : ''}</option>`
-  )).join('');
+  select.innerHTML = state.sites.map((site) => {
+    const stats = getSiteStats(site);
+    const suffix = stats.cdnShopId ? ` · CDN ${stats.cdnShopId}` : '';
+    return `<option value="${escapeHtml(site.id)}">${escapeHtml(site.name)}${site.is_default ? ' (Mặc định)' : ''}${escapeHtml(suffix)}</option>`;
+  }).join('');
 
   const active = getActiveSite();
   state.selectedSiteId = active.id;
   select.value = active.id;
   $('site-url-preview').textContent = active.url;
+  renderSiteMeta();
   renderSitesModalList();
 }
 
+function renderUnassignedCdnBox() {
+  const box = $('unassigned-cdn-box');
+  if (!box) return;
+  const summary = getEffectiveHistorySummary();
+  const unassigned = summary.unassigned || [];
+  if (!unassigned.length) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+
+  const unlinkedSites = state.sites.filter((s) => !s.cdn_shop_id);
+  const candidateSites = unlinkedSites.length ? unlinkedSites : state.sites;
+  const optionsHtml = candidateSites
+    .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`)
+    .join('');
+
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div class="unassigned-cdn-head">
+      <strong>Lịch sử ảnh cũ theo mã CDN chưa gán cửa hàng (${unassigned.length})</strong>
+      <span>Gán đúng mã CDN vào từng cửa hàng để quét &amp; tránh bỏ qua ảnh chưa upload (hoặc để tool tự nhận diện khi bấm Tải lên).</span>
+    </div>
+    <div class="unassigned-cdn-list">
+      ${unassigned.map((bucket) => `
+        <div class="unassigned-cdn-row">
+          <div class="unassigned-cdn-info">
+            <strong>CDN ${escapeHtml(bucket.cdnShopId)}</strong>
+            <small>${bucket.count.toLocaleString('vi-VN')} ảnh${bucket.sampleFileName ? ` · VD: ${escapeHtml(bucket.sampleFileName)}` : ''}</small>
+          </div>
+          <div class="unassigned-cdn-actions">
+            <select class="select-input select-sm" data-bind-select="${escapeHtml(bucket.cdnShopId)}">
+              ${optionsHtml}
+            </select>
+            <button type="button" class="btn btn-sm btn-primary" data-bind-cdn="${escapeHtml(bucket.cdnShopId)}">Gán vào shop</button>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
 function renderSitesModalList() {
+  renderUnassignedCdnBox();
   const container = $('sites-list');
   container.innerHTML = state.sites.map((site) => {
     const isActive = site.id === state.selectedSiteId;
+    const stats = getSiteStats(site);
     return `
       <div class="site-row">
         <div class="site-row-info">
@@ -157,6 +262,8 @@ function renderSitesModalList() {
             <span>${escapeHtml(site.name)}</span>
             ${site.is_default ? '<span class="badge badge-success">Mặc định</span>' : ''}
             ${isActive ? '<span class="badge">Đang chọn</span>' : ''}
+            ${stats.cdnShopId ? `<span class="badge badge-verified">CDN ${escapeHtml(stats.cdnShopId)}</span>` : '<span class="badge badge-warning">Chưa có mã CDN</span>'}
+            <span class="badge">${stats.historyCount.toLocaleString('vi-VN')} ảnh</span>
           </div>
           <span class="site-row-url">${escapeHtml(site.url)}</span>
         </div>
@@ -184,6 +291,7 @@ function renderJob() {
   $('btn-scan').disabled = isRunning || !$('folder-input').value.trim();
   $('batch-size').disabled = isRunning;
   $('chk-skip').disabled = isRunning;
+  $('chk-auto-retry').disabled = isRunning;
   $('chk-headless').disabled = isRunning;
 
   $('btn-start').classList.toggle('hidden', isRunning);
@@ -196,8 +304,13 @@ function renderJob() {
   $('btn-retry').classList.toggle('hidden', isRunning || failedLen === 0);
   $('retry-count').textContent = String(failedLen);
 
-  $('btn-export-csv').disabled = !job.historyCount;
-  $('btn-export-json').disabled = !job.historyCount;
+  const activeSite = getActiveSite();
+  const activeStats = getSiteStats(activeSite);
+  const activeHistoryCount = activeStats.historyCount;
+
+  $('btn-export-csv').disabled = !activeHistoryCount;
+  $('btn-export-json').disabled = !activeHistoryCount;
+  renderSiteMeta();
 
   const badge = $('job-status-badge');
   badge.textContent = STATUS_LABELS[job.status] || job.status;
@@ -222,7 +335,16 @@ function renderJob() {
   mFailed.classList.toggle('text-error', Boolean(job.failedCount));
   $('m-skipped').textContent = skippedDisplay.toLocaleString('vi-VN');
 
-  $('progress-batch').innerHTML = `${job.totalBatches > 0 ? `Batch ${job.batchIndex} / ${job.totalBatches}` : 'Chưa có batch đang chạy'} · Lịch sử đã lưu: <strong>${(job.historyCount || 0).toLocaleString('vi-VN')}</strong> URL`;
+  const phaseText = isRunning && job.phase && PHASE_LABELS[job.phase]
+    ? ` · <strong>${escapeHtml(PHASE_LABELS[job.phase])}</strong>`
+    : '';
+  const verifiedPart = job.verifiedCount > 0
+    ? ` · Xác minh server: <strong>${job.verifiedCount.toLocaleString('vi-VN')}</strong>`
+    : '';
+  const totalAllPart = activeStats.totalHistoryCount > activeHistoryCount
+    ? ` (tổng ${activeStats.totalHistoryCount.toLocaleString('vi-VN')} tất cả shop)`
+    : '';
+  $('progress-batch').innerHTML = `${job.totalBatches > 0 ? `Batch ${job.batchIndex} / ${job.totalBatches}` : 'Chưa có batch đang chạy'}${phaseText}${verifiedPart} · Lịch sử shop <strong>${escapeHtml(activeSite.name)}</strong>: <strong>${activeHistoryCount.toLocaleString('vi-VN')}</strong> URL${escapeHtml(totalAllPart)}`;
   $('progress-count').textContent = `${(job.processedCount || 0).toLocaleString('vi-VN')} / ${(job.pendingTotal || 0).toLocaleString('vi-VN')} (${job.percent || 0}%)`;
   $('progress-fill').style.width = `${job.percent || 0}%`;
 
@@ -232,12 +354,21 @@ function renderJob() {
   $('logs-table').classList.toggle('hidden', logs.length === 0);
 
   $('logs-tbody').innerHTML = logs.map((log) => {
-    const levelClass = log.level === 'success' ? 'badge-success' : log.level === 'error' ? 'badge-error' : log.level === 'warning' ? 'badge-warning' : '';
+    const levelClass = log.level === 'success'
+      ? 'badge-success'
+      : log.level === 'verified'
+        ? 'badge-verified'
+        : log.level === 'error'
+          ? 'badge-error'
+          : log.level === 'warning'
+            ? 'badge-warning'
+            : '';
+    const showNote = Boolean(log.url && log.message && log.message !== 'Tải lên thành công');
     const detailCell = log.url
       ? `<div class="cdn-cell">
            <a class="cdn-link" href="${escapeHtml(log.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(log.url)}</a>
            <button type="button" class="copy-btn" data-copy="${escapeHtml(log.url)}">Copy</button>
-         </div>`
+         </div>${showNote ? `<small class="log-note">${escapeHtml(log.message)}</small>` : ''}`
       : escapeHtml(log.message);
 
     return `
@@ -263,6 +394,16 @@ function renderScanResult() {
   $('scan-pending').textContent = data.pendingCount.toLocaleString('vi-VN');
   $('tab-scanned-count').textContent = String(data.totalFiles);
 
+  const otherEl = $('scan-other-shops');
+  if (otherEl) {
+    if (data.inOtherShopsCount > 0) {
+      otherEl.classList.remove('hidden');
+      otherEl.textContent = `ℹ Có ${data.inOtherShopsCount.toLocaleString('vi-VN')} ảnh đã tải ở shop khác nhưng chưa tải lên shop này — sẽ không bị bỏ qua.`;
+    } else {
+      otherEl.classList.add('hidden');
+    }
+  }
+
   const dupEl = $('scan-duplicates');
   if (data.duplicateNames?.length) {
     dupEl.classList.remove('hidden');
@@ -283,8 +424,8 @@ function renderScanResult() {
       <td>${escapeHtml(formatBytes(file.size))}</td>
       <td>
         ${file.uploaded
-          ? `<div class="cdn-cell"><span class="badge badge-success">Đã tải</span>${file.cdnUrl ? `<a class="cdn-link" href="${escapeHtml(file.cdnUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(file.cdnUrl)}</a>` : ''}</div>`
-          : '<span class="badge">Chờ tải lên</span>'}
+          ? `<div class="cdn-cell"><span class="badge badge-success">Đã tải (shop này)</span>${file.cdnUrl ? `<a class="cdn-link" href="${escapeHtml(file.cdnUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(file.cdnUrl)}</a>` : ''}</div>`
+          : `<div class="cdn-cell"><span class="badge">Chờ tải lên</span>${file.otherShopsCount > 0 ? `<span class="badge badge-verified">Đã có ở ${file.otherShopsCount} shop khác</span>` : ''}</div>`}
       </td>
     </tr>
   `).join('');
@@ -295,21 +436,30 @@ function renderScanResult() {
 async function loadSites() {
   const data = await apiRequest('/api/haravan/sites');
   state.sites = data.sites || [];
+  if (data.historySummary) state.historySummary = data.historySummary;
   renderSites();
 }
 
 async function scanFolder(overridePath) {
   const folderPath = typeof overridePath === 'string' ? overridePath : $('folder-input').value;
+  const activeSite = getActiveSite();
   $('btn-scan').disabled = true;
   $('btn-scan').textContent = 'Đang quét…';
   try {
     const data = await apiRequest('/api/haravan/scan', {
       method: 'POST',
-      body: JSON.stringify({ folderPath, skipUploaded: $('chk-skip').checked }),
+      body: JSON.stringify({
+        folderPath,
+        skipUploaded: $('chk-skip').checked,
+        shopUrl: activeSite.url,
+      }),
     });
     state.scanResult = data;
     renderScanResult();
-    setNotice('success', `Đã quét thấy ${data.totalFiles.toLocaleString('vi-VN')} ảnh (${data.uploadedCount.toLocaleString('vi-VN')} đã tải, ${data.pendingCount.toLocaleString('vi-VN')} ảnh còn lại).`);
+    const otherMsg = data.inOtherShopsCount > 0
+      ? ` · ${data.inOtherShopsCount.toLocaleString('vi-VN')} ảnh mới với shop này (đã có ở shop khác)`
+      : '';
+    setNotice('success', `[${activeSite.name}] Quét thấy ${data.totalFiles.toLocaleString('vi-VN')} ảnh (${data.uploadedCount.toLocaleString('vi-VN')} đã tải lên shop này, ${data.pendingCount.toLocaleString('vi-VN')} ảnh cần tải${otherMsg}).`);
   } catch (err) {
     setNotice('error', err.message);
   } finally {
@@ -347,6 +497,7 @@ function resetSiteForm() {
   state.editingSiteId = null;
   $('site-name-input').value = '';
   $('site-url-input').value = '';
+  if ($('site-cdn-input')) $('site-cdn-input').value = '';
   $('site-default-input').checked = false;
   $('btn-save-site').textContent = '+ Thêm trang';
   $('btn-cancel-edit').classList.add('hidden');
@@ -358,9 +509,19 @@ function connectStream() {
   es.onmessage = (event) => {
     try {
       state.job = JSON.parse(event.data);
+      if (state.job?.historyByShop) {
+        state.historySummary = {
+          totalCount: state.job.totalHistoryCount || 0,
+          byShop: state.job.historyByShop,
+          unassigned: state.job.unassignedCdnBuckets || [],
+        };
+      }
       $('connection-pill').classList.remove('conn-offline');
       $('connection-text').textContent = 'Đã kết nối cục bộ';
       renderJob();
+      if (!$('sites-modal').classList.contains('hidden')) {
+        renderSitesModalList();
+      }
     } catch {
       // ignore
     }
@@ -380,10 +541,16 @@ function bindEvents() {
   $('ws-tab-upload').addEventListener('click', () => switchWorkspaceTab('upload'));
   $('ws-tab-organizer').addEventListener('click', () => switchWorkspaceTab('organizer'));
 
-  $('site-select').addEventListener('change', (e) => {
+  $('site-select').addEventListener('change', async (e) => {
     state.selectedSiteId = e.target.value;
-    $('site-url-preview').textContent = getActiveSite().url;
+    const active = getActiveSite();
+    $('site-url-preview').textContent = active.url;
     persistSettings();
+    renderSiteMeta();
+    renderJob();
+    if ($('folder-input').value.trim() && state.scanResult) {
+      await scanFolder();
+    }
   });
 
   $('folder-input').addEventListener('input', () => {
@@ -392,6 +559,7 @@ function bindEvents() {
   });
   $('batch-size').addEventListener('change', persistSettings);
   $('chk-skip').addEventListener('change', persistSettings);
+  $('chk-auto-retry').addEventListener('change', persistSettings);
   $('chk-headless').addEventListener('change', persistSettings);
 
   $('btn-open-login').addEventListener('click', async () => {
@@ -443,6 +611,7 @@ function bindEvents() {
           folderPath: $('folder-input').value,
           batchSize: Number($('batch-size').value) || 25,
           skipUploaded: $('chk-skip').checked,
+          autoRetry: $('chk-auto-retry').checked,
           headless: $('chk-headless').checked,
           retryFailedOnly,
         }),
@@ -470,8 +639,14 @@ function bindEvents() {
     }
   });
 
-  $('btn-export-csv').addEventListener('click', () => window.open('/api/haravan/upload/export?format=csv', '_blank', 'noopener'));
-  $('btn-export-json').addEventListener('click', () => window.open('/api/haravan/upload/export?format=json', '_blank', 'noopener'));
+  $('btn-export-csv').addEventListener('click', () => {
+    const active = getActiveSite();
+    window.open(`/api/haravan/upload/export?format=csv&shopUrl=${encodeURIComponent(active.url)}`, '_blank', 'noopener');
+  });
+  $('btn-export-json').addEventListener('click', () => {
+    const active = getActiveSite();
+    window.open(`/api/haravan/upload/export?format=json&shopUrl=${encodeURIComponent(active.url)}`, '_blank', 'noopener');
+  });
 
   $('tab-logs').addEventListener('click', () => switchTab('logs'));
   $('tab-scanned').addEventListener('click', () => switchTab('scanned'));
@@ -507,25 +682,69 @@ function bindEvents() {
     e.preventDefault();
     const errEl = $('site-form-error');
     errEl.classList.add('hidden');
+    const cdnRaw = $('site-cdn-input') ? $('site-cdn-input').value.trim() : '';
     const body = {
       name: $('site-name-input').value,
       url: $('site-url-input').value,
       isDefault: $('site-default-input').checked,
+      ...(cdnRaw || state.editingSiteId ? { cdnShopId: cdnRaw || null } : {}),
     };
     try {
       const data = state.editingSiteId
         ? await apiRequest(`/api/haravan/sites/${encodeURIComponent(state.editingSiteId)}`, { method: 'PUT', body: JSON.stringify(body) })
         : await apiRequest('/api/haravan/sites', { method: 'POST', body: JSON.stringify(body) });
       state.sites = data.sites;
+      if (data.historySummary) state.historySummary = data.historySummary;
       if (data.site?.id) state.selectedSiteId = data.site.id;
       persistSettings();
       renderSites();
+      renderJob();
       resetSiteForm();
+      if (data.claimedCount > 0) {
+        setNotice('success', `Đã lưu trang ${data.site?.name || ''} và ghép ${data.claimedCount.toLocaleString('vi-VN')} ảnh lịch sử theo mã CDN.`);
+      }
+      if ($('folder-input').value.trim() && state.scanResult) {
+        await scanFolder();
+      }
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove('hidden');
     }
   });
+
+  if ($('unassigned-cdn-box')) {
+    $('unassigned-cdn-box').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-bind-cdn]');
+      if (!btn) return;
+      const cdnShopId = btn.dataset.bindCdn;
+      const selectEl = $('unassigned-cdn-box').querySelector(`select[data-bind-select="${CSS.escape(cdnShopId)}"]`);
+      const siteId = selectEl?.value;
+      if (!siteId) return;
+
+      const errEl = $('site-form-error');
+      errEl.classList.add('hidden');
+      btn.disabled = true;
+      try {
+        const data = await apiRequest(`/api/haravan/sites/${encodeURIComponent(siteId)}/bind-cdn`, {
+          method: 'POST',
+          body: JSON.stringify({ cdnShopId }),
+        });
+        state.sites = data.sites;
+        if (data.historySummary) state.historySummary = data.historySummary;
+        renderSites();
+        renderJob();
+        setNotice('success', `Đã gán CDN ${cdnShopId} cho cửa hàng "${data.site?.name || ''}" (${(data.claimedCount || 0).toLocaleString('vi-VN')} ảnh lịch sử đã được phân loại).`);
+        if ($('folder-input').value.trim() && state.scanResult) {
+          await scanFolder();
+        }
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
 
   $('sites-list').addEventListener('click', async (e) => {
     const btn = e.target.closest('button[data-action]');
@@ -538,7 +757,11 @@ function bindEvents() {
       state.selectedSiteId = id;
       persistSettings();
       renderSites();
+      renderJob();
       closeModal();
+      if ($('folder-input').value.trim() && state.scanResult) {
+        await scanFolder();
+      }
       return;
     }
 
@@ -546,6 +769,7 @@ function bindEvents() {
       state.editingSiteId = id;
       $('site-name-input').value = site.name;
       $('site-url-input').value = site.url;
+      if ($('site-cdn-input')) $('site-cdn-input').value = site.cdn_shop_id || '';
       $('site-default-input').checked = Boolean(site.is_default);
       $('btn-save-site').textContent = 'Lưu thay đổi';
       $('btn-cancel-edit').classList.remove('hidden');
@@ -561,10 +785,12 @@ function bindEvents() {
           body: JSON.stringify({ isDefault: true }),
         });
         state.sites = data.sites;
+        if (data.historySummary) state.historySummary = data.historySummary;
         renderSites();
       } else if (action === 'delete') {
         const data = await apiRequest(`/api/haravan/sites/${encodeURIComponent(id)}`, { method: 'DELETE' });
         state.sites = data.sites;
+        if (data.historySummary) state.historySummary = data.historySummary;
         if (state.editingSiteId === id) resetSiteForm();
         renderSites();
       }
@@ -584,6 +810,7 @@ async function init() {
   if (saved.folderPath) $('folder-input').value = saved.folderPath;
   if (saved.batchSize) $('batch-size').value = saved.batchSize;
   if (typeof saved.skipUploaded === 'boolean') $('chk-skip').checked = saved.skipUploaded;
+  if (typeof saved.autoRetry === 'boolean') $('chk-auto-retry').checked = saved.autoRetry;
   if (typeof saved.headless === 'boolean') $('chk-headless').checked = saved.headless;
 
   bindEvents();

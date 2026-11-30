@@ -70,6 +70,10 @@ export function createApiMiddleware(
     openFolder = openLocalFolder,
   } = {},
 ) {
+  if (typeof service?.setSitesStore === 'function') {
+    service.setSitesStore(sitesStore);
+  }
+
   return async function apiMiddleware(req, res, next) {
     const rawUrl = req.url || '';
     const parsedUrl = new URL(rawUrl, 'http://localhost');
@@ -86,7 +90,11 @@ export function createApiMiddleware(
       // ---------- Haravan Uploader API ----------
       if (isHaravanApi) {
         if (req.method === 'GET' && pathname === '/api/haravan/sites') {
-          return sendJson(res, 200, { ok: true, sites: sitesStore.list() });
+          return sendJson(res, 200, {
+            ok: true,
+            sites: sitesStore.list(),
+            historySummary: service.getHistorySummary?.() || null,
+          });
         }
 
         if (req.method === 'POST' && pathname === '/api/haravan/sites') {
@@ -95,24 +103,70 @@ export function createApiMiddleware(
             name: body.name,
             url: body.url,
             isDefault: body.isDefault ?? body.is_default,
+            cdnShopId: body.cdnShopId ?? body.cdn_shop_id,
           });
-          return sendJson(res, 201, { ok: true, ...result });
+          let claimedCount = 0;
+          if (result.site?.cdn_shop_id && typeof service.bindShopCdnId === 'function') {
+            const bindRes = service.bindShopCdnId(result.site.url, result.site.cdn_shop_id);
+            claimedCount = bindRes?.claimedCount || 0;
+          }
+          return sendJson(res, 201, {
+            ok: true,
+            ...result,
+            claimedCount,
+            historySummary: service.getHistorySummary?.() || null,
+          });
         }
 
         if (pathname.startsWith('/api/haravan/sites/')) {
-          const siteId = decodeURIComponent(pathname.slice('/api/haravan/sites/'.length));
+          const rest = pathname.slice('/api/haravan/sites/'.length);
+          if (req.method === 'POST' && rest.endsWith('/bind-cdn')) {
+            const siteId = decodeURIComponent(rest.slice(0, -'/bind-cdn'.length));
+            const body = await readJsonBody(req);
+            const result = sitesStore.update(siteId, {
+              cdnShopId: body.cdnShopId ?? body.cdn_shop_id,
+            });
+            const bindRes = result.site?.cdn_shop_id && typeof service.bindShopCdnId === 'function'
+              ? service.bindShopCdnId(result.site.url, result.site.cdn_shop_id)
+              : { claimedCount: 0 };
+            return sendJson(res, 200, {
+              ok: true,
+              ...result,
+              claimedCount: bindRes?.claimedCount || 0,
+              historySummary: service.getHistorySummary?.() || null,
+            });
+          }
+
+          const siteId = decodeURIComponent(rest);
           if (req.method === 'PUT') {
             const body = await readJsonBody(req);
             const result = sitesStore.update(siteId, {
               name: body.name,
               url: body.url,
               isDefault: body.isDefault ?? body.is_default,
+              cdnShopId: body.cdnShopId !== undefined || body.cdn_shop_id !== undefined
+                ? (body.cdnShopId ?? body.cdn_shop_id)
+                : undefined,
             });
-            return sendJson(res, 200, { ok: true, ...result });
+            let claimedCount = 0;
+            if (result.site?.cdn_shop_id && typeof service.bindShopCdnId === 'function') {
+              const bindRes = service.bindShopCdnId(result.site.url, result.site.cdn_shop_id);
+              claimedCount = bindRes?.claimedCount || 0;
+            }
+            return sendJson(res, 200, {
+              ok: true,
+              ...result,
+              claimedCount,
+              historySummary: service.getHistorySummary?.() || null,
+            });
           }
           if (req.method === 'DELETE') {
             const result = sitesStore.remove(siteId);
-            return sendJson(res, 200, { ok: true, ...result });
+            return sendJson(res, 200, {
+              ok: true,
+              ...result,
+              historySummary: service.getHistorySummary?.() || null,
+            });
           }
         }
 
@@ -132,6 +186,7 @@ export function createApiMiddleware(
           const body = await readJsonBody(req);
           const result = service.scanFolder(body.folderPath, {
             skipUploaded: body.skipUploaded !== false,
+            shopUrl: body.shopUrl || null,
           });
           return sendJson(res, 200, { ok: true, ...result });
         }
@@ -145,6 +200,7 @@ export function createApiMiddleware(
             skipUploaded: body.skipUploaded,
             headless: body.headless,
             retryFailedOnly: body.retryFailedOnly,
+            autoRetry: body.autoRetry,
           });
           return sendJson(res, 202, { ok: true, state: snapshot });
         }
@@ -165,7 +221,9 @@ export function createApiMiddleware(
 
         if (req.method === 'GET' && pathname === '/api/haravan/upload/export') {
           const format = parsedUrl.searchParams.get('format') || 'json';
-          const exported = service.exportHistory(format);
+          const shopUrl = parsedUrl.searchParams.get('shopUrl') || null;
+          const scope = parsedUrl.searchParams.get('scope') || (shopUrl ? 'shop' : 'all');
+          const exported = service.exportHistory(format, { shopUrl, scope });
           res.statusCode = 200;
           res.setHeader('Content-Type', exported.contentType);
           res.setHeader('Content-Disposition', `attachment; filename="${exported.fileName}"`);

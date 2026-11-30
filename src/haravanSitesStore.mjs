@@ -21,6 +21,27 @@ function sanitizeName(value) {
   return cleaned;
 }
 
+function sanitizeCdnShopId(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  const urlMatch = raw.match(/\/files\/(\d+)\/file/i);
+  const candidate = urlMatch ? urlMatch[1] : raw;
+  if (!/^\d{4,20}$/.test(candidate)) {
+    throw new Error('Mã CDN cửa hàng không hợp lệ (chỉ gồm chữ số, ví dụ: 1000033760 hoặc dán link CDN của shop).');
+  }
+  return candidate;
+}
+
+function getShopOrigin(rawUrl) {
+  try {
+    return new URL(normalizeHaravanFilesUrl(rawUrl)).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 export class HaravanSitesStore {
   constructor(options = {}) {
     const cwd = options.cwd || process.cwd();
@@ -65,13 +86,17 @@ export class HaravanSitesStore {
     return sites;
   }
 
-  create({ name, url, isDefault = false }) {
+  create({ name, url, isDefault = false, cdnShopId } = {}) {
     const cleanName = sanitizeName(name);
     const normalizedUrl = normalizeHaravanFilesUrl(url);
+    const cleanCdnShopId = sanitizeCdnShopId(cdnShopId) ?? null;
     const sites = this.list();
 
     if (sites.some((item) => item.url.toLowerCase() === normalizedUrl.toLowerCase())) {
       throw new Error('URL trang Haravan này đã tồn tại trong danh sách.');
+    }
+    if (cleanCdnShopId && sites.some((item) => item.cdn_shop_id && item.cdn_shop_id === cleanCdnShopId)) {
+      throw new Error(`Mã CDN ${cleanCdnShopId} đã được gán cho một cửa hàng khác.`);
     }
 
     const shouldBeDefault = Boolean(isDefault) || sites.length === 0;
@@ -83,6 +108,7 @@ export class HaravanSitesStore {
       id: crypto.randomUUID(),
       name: cleanName,
       url: normalizedUrl,
+      cdn_shop_id: cleanCdnShopId,
       is_default: shouldBeDefault,
       created_at: new Date().toISOString(),
     };
@@ -92,7 +118,7 @@ export class HaravanSitesStore {
     return { site: created, sites: nextSites };
   }
 
-  update(id, { name, url, isDefault }) {
+  update(id, { name, url, isDefault, cdnShopId } = {}) {
     const sites = this.list();
     const index = sites.findIndex((item) => item.id === id);
     if (index === -1) {
@@ -102,9 +128,13 @@ export class HaravanSitesStore {
     const current = sites[index];
     const cleanName = name !== undefined ? sanitizeName(name) : current.name;
     const normalizedUrl = url !== undefined ? normalizeHaravanFilesUrl(url) : current.url;
+    const cleanCdnShopId = cdnShopId !== undefined ? sanitizeCdnShopId(cdnShopId) : (current.cdn_shop_id ?? null);
 
     if (sites.some((item) => item.id !== id && item.url.toLowerCase() === normalizedUrl.toLowerCase())) {
       throw new Error('URL trang Haravan này đã tồn tại trong danh sách.');
+    }
+    if (cleanCdnShopId && sites.some((item) => item.id !== id && item.cdn_shop_id === cleanCdnShopId)) {
+      throw new Error(`Mã CDN ${cleanCdnShopId} đã được gán cho một cửa hàng khác.`);
     }
 
     const setDefault = isDefault === true;
@@ -114,6 +144,7 @@ export class HaravanSitesStore {
           ...item,
           name: cleanName,
           url: normalizedUrl,
+          cdn_shop_id: cleanCdnShopId,
           is_default: isDefault !== undefined ? Boolean(isDefault) : item.is_default,
           updated_at: new Date().toISOString(),
         };
@@ -127,6 +158,40 @@ export class HaravanSitesStore {
 
     this.writeAll(nextSites);
     return { site: nextSites[index], sites: nextSites };
+  }
+
+  findByShopUrl(shopUrl) {
+    const targetOrigin = getShopOrigin(shopUrl);
+    if (!targetOrigin) return null;
+    const sites = this.list();
+    return sites.find((item) => getShopOrigin(item.url) === targetOrigin) || null;
+  }
+
+  bindCdnShopId(shopUrl, cdnShopId) {
+    const cleanCdnShopId = sanitizeCdnShopId(cdnShopId);
+    if (!cleanCdnShopId) return null;
+    const targetOrigin = getShopOrigin(shopUrl);
+    if (!targetOrigin) return null;
+
+    const sites = this.list();
+    const index = sites.findIndex((item) => getShopOrigin(item.url) === targetOrigin);
+    if (index === -1) return null;
+
+    // Never steal a CDN ID already explicitly bound to a different shop
+    const conflict = sites.find((item, idx) => idx !== index && item.cdn_shop_id === cleanCdnShopId);
+    if (conflict) return sites[index];
+
+    if (sites[index].cdn_shop_id === cleanCdnShopId) {
+      return sites[index];
+    }
+
+    const nextSites = sites.map((item, idx) => (
+      idx === index
+        ? { ...item, cdn_shop_id: cleanCdnShopId, updated_at: new Date().toISOString() }
+        : item
+    ));
+    this.writeAll(nextSites);
+    return nextSites[index];
   }
 
   remove(id) {

@@ -60,6 +60,7 @@
               </div>
               <select id="site-select" class="select-input"></select>
               <div id="site-url-preview" class="url-preview"></div>
+              <div id="site-cdn-meta" class="site-cdn-meta"></div>
             </div>
 
             <button id="btn-open-login" type="button" class="btn btn-full">
@@ -86,9 +87,10 @@
             <div id="scan-summary" class="scan-summary hidden">
               <div class="scan-grid">
                 <div><strong id="scan-total">0</strong><span>Tổng ảnh</span></div>
-                <div><strong id="scan-uploaded">0</strong><span>Đã tải</span></div>
+                <div><strong id="scan-uploaded">0</strong><span>Đã tải (shop này)</span></div>
                 <div><strong id="scan-pending">0</strong><span>Còn lại</span></div>
               </div>
+              <p id="scan-other-shops" class="info-note hidden"></p>
               <p id="scan-duplicates" class="duplicate-warn hidden"></p>
             </div>
           </section>
@@ -109,6 +111,10 @@
               <label class="checkline">
                 <input id="chk-skip" type="checkbox" checked />
                 <span>Bỏ qua ảnh đã tải trước đó (Resume)</span>
+              </label>
+              <label class="checkline">
+                <input id="chk-auto-retry" type="checkbox" checked />
+                <span>Tự đối soát server &amp; thử lại khi lỗi mạng</span>
               </label>
               <label class="checkline">
                 <input id="chk-headless" type="checkbox" />
@@ -507,6 +513,10 @@
               <input id="site-url-input" type="text" class="text-input" placeholder="https://minhtriet-com-vn.myharavan.com/admin/settings/files" required />
             </div>
           </div>
+          <div class="field">
+            <label for="site-cdn-input">Mã CDN cửa hàng (tùy chọn — tự động nhận diện khi upload)</label>
+            <input id="site-cdn-input" type="text" class="text-input" placeholder="Ví dụ: 1000033760 hoặc dán 1 link cdn.hstatic.net/files/... của shop" />
+          </div>
           <div class="site-form-footer">
             <label class="checkline">
               <input id="site-default-input" type="checkbox" />
@@ -519,6 +529,8 @@
           </div>
           <p id="site-form-error" class="error-text hidden" role="alert"></p>
         </form>
+
+        <div id="unassigned-cdn-box" class="unassigned-cdn-box hidden"></div>
 
         <div id="sites-list" class="sites-list"></div>
       </div>
