@@ -15,9 +15,9 @@ const DEFAULT_BATCH_TIMEOUT_MS = 120000;
 const DEFAULT_BATCH_IDLE_TIMEOUT_MS = 60000;
 const DEFAULT_MAX_BATCH_TIMEOUT_MS = 300000;
 const DEFAULT_RESPONSE_JSON_TIMEOUT_MS = 20000;
-const DEFAULT_GRACE_PERIOD_MS = 2500;
-const DEFAULT_VERIFY_ATTEMPTS = 2;
-const DEFAULT_VERIFY_DELAY_MS = 3500;
+const DEFAULT_GRACE_PERIOD_MS = 1000;
+const DEFAULT_VERIFY_ATTEMPTS = 1;
+const DEFAULT_VERIFY_DELAY_MS = 2000;
 const DEFAULT_AUTO_RETRY_MAX = 2;
 const DEFAULT_RETRY_DELAYS_MS = [5000, 15000];
 const DEFAULT_RETRY_SUB_BATCH_SIZE = 5;
@@ -1207,7 +1207,7 @@ export class HaravanUploaderService extends EventEmitter {
       folderPath: '',
       batchSize: DEFAULT_BATCH_SIZE,
       skipUploaded: true,
-      autoRetry: true,
+      autoRetry: false,
       headless: false,
       batchIndex: 0,
       totalBatches: 0,
@@ -1460,7 +1460,7 @@ export class HaravanUploaderService extends EventEmitter {
     const shopOrigin = getShopOriginKey(shopUrl);
     const batchSize = Math.max(1, Math.min(50, Number.parseInt(options.batchSize ?? DEFAULT_BATCH_SIZE, 10) || DEFAULT_BATCH_SIZE));
     const skipUploaded = options.skipUploaded !== false;
-    const autoRetry = options.autoRetry !== false;
+    const autoRetry = Boolean(options.autoRetry);
     const headless = Boolean(options.headless);
     const retryFailedOnly = Boolean(options.retryFailedOnly);
     const previousRunStartedAt = this.lastRunStartedAt;
@@ -2128,7 +2128,7 @@ export class HaravanUploaderService extends EventEmitter {
     headless,
     historyStore,
     skipUploaded = true,
-    autoRetry = true,
+    autoRetry = false,
     retryFailedOnly = false,
     previousRunStartedAt = null,
   }) {
@@ -2631,11 +2631,11 @@ export class HaravanUploaderService extends EventEmitter {
           stillMissing = pendingRetry;
         }
 
-        // Any file still missing after verification (+ auto-retries) is genuinely failed
+        // Any file still missing after quick verification (and optional auto-retries) is recorded & skipped without blocking next batch
         for (const { file, error } of stillMissing) {
           const finalMsg = autoRetry && this.autoRetryMax > 0
             ? `Đã đối soát Haravan & thử lại ${this.autoRetryMax} lần nhưng không thành công (${error})`
-            : `Đã đối soát Haravan nhưng không thấy ảnh trên server (${error})`;
+            : `Đã đối soát nhanh nhưng chưa thấy trên server — bỏ qua, không tải lại (${error})`;
           this.recordFailedFile(file, finalMsg);
           if (sheetsCfg?.pushFailedRows) {
             batchSheetRows.push({

@@ -155,6 +155,7 @@ test('HTTP middleware handles sites CRUD, folder picker, scan, and export', asyn
     const sitesStore = new HaravanSitesStore({ filePath: path.join(tmpDir, 'haravan-sites.json') });
     const middleware = createApiMiddleware(service, {
       sitesStore,
+      sheetsSync: null,
       pickFolder: async () => ({ cancelled: false, folderPath: imgDir }),
     });
 
@@ -785,7 +786,7 @@ test('auto-migrates legacy flat v1 upload-history.json by CDN shop ID, supports 
     });
 
     // Bind Shop B via HTTP bind-cdn endpoint (testing full API middleware)
-    const middleware = createApiMiddleware(service, { sitesStore });
+    const middleware = createApiMiddleware(service, { sitesStore, sheetsSync: null });
     const server = http.createServer((req, res) => middleware(req, res, () => {
       res.statusCode = 404;
       res.end();
@@ -825,6 +826,81 @@ test('auto-migrates legacy flat v1 upload-history.json by CDN shop ID, supports 
       stripHaravanDuplicateHash('may-khoan_a77c065e1ce446238329d930d39ea964.jpg'),
       'may-khoan.jpg',
     );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('skips retrying uncertain network errors by default so batches proceed without wasting time', async () => {
+  const tmpDir = createTempWorkspace();
+  try {
+    const imgDir = path.join(tmpDir, 'imgs');
+    fs.mkdirSync(imgDir, { recursive: true });
+    fs.writeFileSync(path.join(imgDir, 'ok.jpg'), '1111');
+    fs.writeFileSync(path.join(imgDir, 'err-skip.jpg'), '2222');
+
+    const historyPath = path.join(tmpDir, 'upload-history.json');
+    let setInputFilesCalls = 0;
+
+    const service = new HaravanUploaderService({
+      historyPath,
+      profileDir: path.join(tmpDir, '.haravan-profile'),
+      batchDelayMs: 0,
+      gracePeriodMs: 10,
+      verifyDelayMs: 10,
+      fetchImpl: null,
+      verifyOnServer: async () => [],
+      launchContext: async () => createFakeContext({
+        onSetInputFiles: async (filePaths, pageEvents) => {
+          setInputFilesCalls++;
+          for (const filePath of filePaths) {
+            const fileName = path.basename(filePath);
+            if (fileName === 'ok.jpg') {
+              queueMicrotask(() => {
+                pageEvents.emit('response', {
+                  url: () => 'https://minhtriet-com-vn.myharavan.com/admin/call/com_api/files/media/storage/upload',
+                  request: () => ({ method: () => 'POST' }),
+                  ok: () => true,
+                  status: () => 200,
+                  json: async () => ({
+                    data: {
+                      data: {
+                        id: 501,
+                        fileName,
+                        url: `https://cdn.hstatic.net/files/1000033760/file/${fileName}`,
+                        createdDate: new Date().toISOString(),
+                      },
+                      hasError: false,
+                    },
+                  }),
+                });
+              });
+            } else {
+              queueMicrotask(() => {
+                pageEvents.emit('requestfailed', {
+                  url: () => 'https://minhtriet-com-vn.myharavan.com/admin/call/com_api/files/media/storage/upload',
+                  method: () => 'POST',
+                  postData: () => `filename="${fileName}"`,
+                  failure: () => ({ errorText: 'net::ERR_CONNECTION_RESET' }),
+                });
+              });
+            }
+          }
+        },
+      }),
+    });
+
+    // autoRetry omitted -> defaults to false (skip without retrying)
+    await service.startUpload({ folderPath: imgDir, batchSize: 10, skipUploaded: true, headless: true });
+    await service.activeUploadPromise;
+
+    const snap = service.getSnapshot();
+    assert.equal(setInputFilesCalls, 1);
+    assert.equal(snap.uploadedCount, 1);
+    assert.equal(snap.failedCount, 1);
+    assert.equal(snap.failedFiles.length, 1);
+    assert.equal(snap.failedFiles[0].fileName, 'err-skip.jpg');
+    assert.ok(snap.latestLogs.some((l) => l.fileName === 'err-skip.jpg' && l.message.includes('bỏ qua, không tải lại')));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

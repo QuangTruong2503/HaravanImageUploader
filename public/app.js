@@ -108,7 +108,7 @@ function persistSettings() {
       folderPath: $('folder-input').value,
       batchSize: $('batch-size').value,
       skipUploaded: $('chk-skip').checked,
-      autoRetry: $('chk-auto-retry').checked,
+      autoRetryOnError: $('chk-auto-retry').checked,
       headless: $('chk-headless').checked,
     }));
   } catch {
@@ -1097,7 +1097,7 @@ async function init() {
   if (saved.folderPath) $('folder-input').value = saved.folderPath;
   if (saved.batchSize) $('batch-size').value = saved.batchSize;
   if (typeof saved.skipUploaded === 'boolean') $('chk-skip').checked = saved.skipUploaded;
-  if (typeof saved.autoRetry === 'boolean') $('chk-auto-retry').checked = saved.autoRetry;
+  if (typeof saved.autoRetryOnError === 'boolean') $('chk-auto-retry').checked = saved.autoRetryOnError;
   if (typeof saved.headless === 'boolean') $('chk-headless').checked = saved.headless;
 
   bindEvents();
