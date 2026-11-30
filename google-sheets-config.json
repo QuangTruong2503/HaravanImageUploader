@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "webAppUrl": "https://script.google.com/macros/s/AKfycbyPvO3go5BqyrBJ3n1KfjDt2LzzdUZVppzJx0CcVr3zkTuUuGCF9rYkv3B7sn3W9erCdA/exec",
+  "secretToken": "0382015103",
+  "machineName": "brando",
+  "autoPushBatch": true,
+  "autoPullBeforeUpload": true,
+  "pushFailedRows": true,
+  "lastTestAt": null,
+  "lastSyncAt": "2026-11-30T06:22:47.081Z",
+  "spreadsheetName": null,
+  "spreadsheetUrl": null
+}

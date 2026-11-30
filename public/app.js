@@ -24,6 +24,7 @@ const LEVEL_LABELS = {
 };
 
 const PHASE_LABELS = {
+  syncing_sheets: 'Đang đồng bộ lịch sử từ Google Sheets…',
   verifying: 'Đang đối soát server Haravan…',
   retrying: 'Đang tự động thử lại…',
   waiting_network: 'Đang chờ mạng ổn định…',
@@ -34,6 +35,8 @@ const $ = (id) => document.getElementById(id);
 const state = {
   sites: [],
   historySummary: null,
+  sheetsStatus: null,
+  sheetsScriptCode: null,
   selectedSiteId: '',
   editingSiteId: null,
   scanResult: null,
@@ -311,6 +314,7 @@ function renderJob() {
   $('btn-export-csv').disabled = !activeHistoryCount;
   $('btn-export-json').disabled = !activeHistoryCount;
   renderSiteMeta();
+  renderSheetsIndicators(isRunning);
 
   const badge = $('job-status-badge');
   badge.textContent = STATUS_LABELS[job.status] || job.status;
@@ -438,6 +442,153 @@ async function loadSites() {
   state.sites = data.sites || [];
   if (data.historySummary) state.historySummary = data.historySummary;
   renderSites();
+}
+
+async function loadSheetsStatus() {
+  try {
+    const data = await apiRequest('/api/haravan/sheets/status');
+    state.sheetsStatus = data;
+    renderSheetsIndicators(['running', 'waiting_login', 'stopping'].includes(state.job.status));
+    if (!$('sheets-modal').classList.contains('hidden')) {
+      renderSheetsModal();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function renderSheetsIndicators(isRunning = false) {
+  const status = state.sheetsStatus;
+  const enabled = Boolean(status?.enabled || state.job?.sheetsEnabled);
+  const pendingBatches = status ? (status.pendingBatches || 0) : (state.job?.sheetsPendingBatches || 0);
+
+  const quickPullBtn = $('btn-sheets-quick-pull');
+  if (quickPullBtn) {
+    quickPullBtn.classList.toggle('hidden', !enabled);
+    quickPullBtn.disabled = isRunning;
+  }
+
+  const pillBadge = $('sheets-pill-badge');
+  if (pillBadge) {
+    if (pendingBatches > 0) {
+      pillBadge.classList.remove('hidden');
+      pillBadge.textContent = String(pendingBatches);
+      pillBadge.title = `${pendingBatches} batch đang chờ đẩy bù lên Google Sheets`;
+    } else {
+      pillBadge.classList.add('hidden');
+    }
+  }
+
+  const modalBtn = $('btn-sheets-modal');
+  if (modalBtn) {
+    modalBtn.classList.toggle('btn-sheets-active', enabled);
+  }
+}
+
+function setSheetsFormMsg(tone, text) {
+  const el = $('sheets-form-msg');
+  if (!el) return;
+  if (!text) {
+    el.classList.add('hidden');
+    el.textContent = '';
+    return;
+  }
+  el.className = `sheets-form-msg sheets-msg-${tone}`;
+  el.textContent = text;
+  el.classList.remove('hidden');
+}
+
+function renderSheetsModal() {
+  const status = state.sheetsStatus;
+  const cfg = status?.config || {};
+  $('sheets-enabled').checked = Boolean(cfg.enabled);
+  $('sheets-url').value = cfg.webAppUrl || '';
+  $('sheets-token').value = cfg.secretToken || '';
+  $('sheets-machine').value = cfg.machineName || '';
+  $('sheets-auto-pull').checked = cfg.autoPullBeforeUpload !== false;
+  $('sheets-auto-push').checked = cfg.autoPushBatch !== false;
+  $('sheets-push-failed').checked = cfg.pushFailedRows !== false;
+
+  const banner = $('sheets-status-banner');
+  if (status?.enabled) {
+    const sheetLink = cfg.spreadsheetUrl
+      ? ` · <a href="${escapeHtml(cfg.spreadsheetUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(cfg.spreadsheetName || 'Mở Google Sheet')}</a>`
+      : (cfg.spreadsheetName ? ` · <strong>${escapeHtml(cfg.spreadsheetName)}</strong>` : '');
+    const syncInfo = cfg.lastSyncAt ? ` · Đồng bộ gần nhất: ${escapeHtml(formatTime(cfg.lastSyncAt))}` : '';
+    const errInfo = status.lastError ? `<div class="sheets-err-line">Lỗi gần nhất: ${escapeHtml(status.lastError)}</div>` : '';
+    banner.className = 'sheets-banner sheets-banner-ok';
+    banner.innerHTML = `<strong>Đang bật đồng bộ 2 chiều</strong>${sheetLink}${syncInfo}${errInfo}`;
+  } else {
+    banner.className = 'sheets-banner';
+    banner.textContent = cfg.webAppUrl
+      ? 'Đã lưu URL Google Apps Script nhưng đang tắt đồng bộ. Bật checkbox bên dưới để tự động đồng bộ.'
+      : 'Chưa cấu hình Google Sheets. Mở hướng dẫn 3 phút bên dưới để lấy URL Web App Apps Script.';
+  }
+
+  const pendingBatches = status?.pendingBatches || 0;
+  const flushBtn = $('btn-sheets-flush');
+  flushBtn.classList.toggle('hidden', pendingBatches === 0);
+  $('sheets-pending-count').textContent = String(pendingBatches);
+
+  const actionsEnabled = Boolean(status?.enabled);
+  $('btn-sheets-pull-shop').disabled = !actionsEnabled;
+  $('btn-sheets-pull-all').disabled = !actionsEnabled;
+  $('btn-sheets-push-shop').disabled = !actionsEnabled;
+  $('btn-sheets-push-all').disabled = !actionsEnabled;
+}
+
+async function ensureAppsScriptLoaded() {
+  if (state.sheetsScriptCode) return state.sheetsScriptCode;
+  try {
+    const data = await apiRequest('/api/haravan/sheets/script');
+    state.sheetsScriptCode = data.code || '';
+    $('sheets-script-preview').textContent = state.sheetsScriptCode;
+  } catch (err) {
+    $('sheets-script-preview').textContent = `Không tải được mã mẫu: ${err.message}`;
+  }
+  return state.sheetsScriptCode;
+}
+
+async function pullFromGoogleSheets(scope = 'shop', triggerBtn = null) {
+  const activeSite = getActiveSite();
+  const prevText = triggerBtn?.textContent;
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Đang kéo từ Sheet…';
+  }
+  try {
+    const data = await apiRequest('/api/haravan/sheets/pull', {
+      method: 'POST',
+      body: JSON.stringify({
+        scope,
+        shopUrl: activeSite.url,
+        shopName: activeSite.name,
+      }),
+    });
+    if (data.sites) state.sites = data.sites;
+    if (data.historySummary) state.historySummary = data.historySummary;
+    if (data.sheetsStatus) state.sheetsStatus = data.sheetsStatus;
+    renderSites();
+    renderJob();
+    if (!$('sheets-modal').classList.contains('hidden')) {
+      renderSheetsModal();
+    }
+    const msg = `Đã kéo ${data.fetchedCount.toLocaleString('vi-VN')} dòng từ Google Sheets (+${data.addedCount.toLocaleString('vi-VN')} ảnh mới, cập nhật ${data.updatedCount.toLocaleString('vi-VN')}).`;
+    setSheetsFormMsg('success', msg);
+    setNotice('success', msg);
+    if ($('folder-input').value.trim() && state.scanResult) {
+      await scanFolder();
+    }
+  } catch (err) {
+    setSheetsFormMsg('error', err.message);
+    setNotice('error', `Kéo từ Google Sheets thất bại: ${err.message}`);
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.textContent = prevText;
+      triggerBtn.disabled = false;
+    }
+    renderSheetsIndicators(['running', 'waiting_login', 'stopping'].includes(state.job.status));
+  }
 }
 
 async function scanFolder(overridePath) {
@@ -799,6 +950,142 @@ function bindEvents() {
       errEl.classList.remove('hidden');
     }
   });
+
+  // Google Sheets Modal & 2-Way Sync
+  const openSheetsModal = async () => {
+    setSheetsFormMsg('', '');
+    await loadSheetsStatus();
+    renderSheetsModal();
+    $('sheets-modal').classList.remove('hidden');
+    ensureAppsScriptLoaded();
+  };
+  const closeSheetsModal = () => $('sheets-modal').classList.add('hidden');
+
+  $('btn-sheets-modal').addEventListener('click', openSheetsModal);
+  $('btn-close-sheets-modal').addEventListener('click', closeSheetsModal);
+  $('sheets-modal').addEventListener('click', (e) => {
+    if (e.target === $('sheets-modal')) closeSheetsModal();
+  });
+
+  $('btn-sheets-quick-pull').addEventListener('click', () => {
+    pullFromGoogleSheets('shop', $('btn-sheets-quick-pull'));
+  });
+
+  $('btn-sheets-test').addEventListener('click', async () => {
+    const btn = $('btn-sheets-test');
+    btn.disabled = true;
+    btn.textContent = 'Đang kiểm tra…';
+    setSheetsFormMsg('', '');
+    try {
+      const data = await apiRequest('/api/haravan/sheets/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          webAppUrl: $('sheets-url').value.trim(),
+          secretToken: $('sheets-token').value.trim(),
+        }),
+      });
+      if (data.status) state.sheetsStatus = data.status;
+      setSheetsFormMsg('success', `Kết nối thành công tới file "${data.spreadsheetName || 'Google Sheet'}" (${(data.sheets || []).length} tab).`);
+    } catch (err) {
+      setSheetsFormMsg('error', err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Kiểm tra kết nối';
+    }
+  });
+
+  $('sheets-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    setSheetsFormMsg('', '');
+    try {
+      const data = await apiRequest('/api/haravan/sheets/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: $('sheets-enabled').checked,
+          webAppUrl: $('sheets-url').value.trim(),
+          secretToken: $('sheets-token').value.trim(),
+          machineName: $('sheets-machine').value.trim(),
+          autoPullBeforeUpload: $('sheets-auto-pull').checked,
+          autoPushBatch: $('sheets-auto-push').checked,
+          pushFailedRows: $('sheets-push-failed').checked,
+        }),
+      });
+      state.sheetsStatus = data;
+      renderSheetsModal();
+      renderSheetsIndicators(['running', 'waiting_login', 'stopping'].includes(state.job.status));
+      setSheetsFormMsg('success', 'Đã lưu cấu hình đồng bộ Google Sheets.');
+      setNotice('success', data.enabled ? 'Đã bật đồng bộ 2 chiều Google Sheets.' : 'Đã lưu cấu hình Google Sheets (đang tắt).');
+    } catch (err) {
+      setSheetsFormMsg('error', err.message);
+    }
+  });
+
+  $('btn-sheets-pull-shop').addEventListener('click', () => pullFromGoogleSheets('shop', $('btn-sheets-pull-shop')));
+  $('btn-sheets-pull-all').addEventListener('click', () => pullFromGoogleSheets('all', $('btn-sheets-pull-all')));
+
+  const pushLocalToSheets = async (scope, triggerBtn) => {
+    const activeSite = getActiveSite();
+    const prevText = triggerBtn.textContent;
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Đang đẩy lên Sheet…';
+    setSheetsFormMsg('', '');
+    try {
+      const data = await apiRequest('/api/haravan/sheets/push-local', {
+        method: 'POST',
+        body: JSON.stringify({
+          scope,
+          shopUrl: activeSite.url,
+          shopName: activeSite.name,
+        }),
+      });
+      if (data.sheetsStatus) state.sheetsStatus = data.sheetsStatus;
+      renderSheetsModal();
+      renderSheetsIndicators(['running', 'waiting_login', 'stopping'].includes(state.job.status));
+      const msg = `Đã đẩy ${data.totalRows.toLocaleString('vi-VN')} dòng lên Google Sheets (thêm mới ${data.inserted.toLocaleString('vi-VN')}, cập nhật ${data.updated.toLocaleString('vi-VN')}).`;
+      setSheetsFormMsg('success', msg);
+      setNotice('success', msg);
+    } catch (err) {
+      setSheetsFormMsg('error', err.message);
+      setNotice('error', `Đẩy lên Google Sheets thất bại: ${err.message}`);
+    } finally {
+      triggerBtn.textContent = prevText;
+      triggerBtn.disabled = false;
+    }
+  };
+
+  $('btn-sheets-push-shop').addEventListener('click', () => pushLocalToSheets('shop', $('btn-sheets-push-shop')));
+  $('btn-sheets-push-all').addEventListener('click', () => pushLocalToSheets('all', $('btn-sheets-push-all')));
+
+  $('btn-sheets-flush').addEventListener('click', async () => {
+    const btn = $('btn-sheets-flush');
+    btn.disabled = true;
+    try {
+      const data = await apiRequest('/api/haravan/sheets/flush', { method: 'POST', body: '{}' });
+      if (data.sheetsStatus) state.sheetsStatus = data.sheetsStatus;
+      renderSheetsModal();
+      renderSheetsIndicators(['running', 'waiting_login', 'stopping'].includes(state.job.status));
+      setSheetsFormMsg(data.ok ? 'success' : 'error', data.ok
+        ? `Đã đẩy bù thành công ${data.flushed} batch từ hàng đợi offline.`
+        : `Đã đẩy ${data.flushed} batch, còn ${data.remaining} batch lỗi: ${data.error || ''}`);
+    } catch (err) {
+      setSheetsFormMsg('error', err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('btn-copy-script').addEventListener('click', async () => {
+    const code = await ensureAppsScriptLoaded();
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      const btn = $('btn-copy-script');
+      btn.textContent = '✓ Đã copy mã Code.gs';
+      setTimeout(() => { btn.textContent = '📋 Copy toàn bộ mã Code.gs'; }, 1800);
+    } catch {
+      setSheetsFormMsg('error', 'Không tự copy được, bạn hãy bôi đen mã ở khung bên dưới để copy.');
+    }
+  });
 }
 
 async function init() {
@@ -830,6 +1117,7 @@ async function init() {
   });
 
   await loadSites();
+  await loadSheetsStatus();
   renderJob();
   connectStream();
 }

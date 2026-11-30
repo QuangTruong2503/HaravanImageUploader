@@ -144,6 +144,11 @@
             </div>
             <div class="head-actions">
               <span id="job-status-badge" class="badge">Sẵn sàng</span>
+              <button id="btn-sheets-quick-pull" type="button" class="btn hidden" title="Kéo lịch sử mới nhất từ Google Sheets cho shop đang chọn">⬇ Kéo từ Sheet</button>
+              <button id="btn-sheets-modal" type="button" class="btn">
+                ☁ Google Sheets
+                <span id="sheets-pill-badge" class="ws-tab-badge hidden">0</span>
+              </button>
               <button id="btn-export-csv" type="button" class="btn" disabled>Export CSV</button>
               <button id="btn-export-json" type="button" class="btn" disabled>Export JSON</button>
             </div>
@@ -533,6 +538,98 @@
         <div id="unassigned-cdn-box" class="unassigned-cdn-box hidden"></div>
 
         <div id="sites-list" class="sites-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal đồng bộ Google Sheets (Apps Script 2 chiều) -->
+  <div id="sheets-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sheets-modal-title">
+    <div class="modal-panel modal-panel-wide">
+      <div class="modal-head">
+        <h3 id="sheets-modal-title">Đồng bộ Google Sheets (2 chiều · Apps Script)</h3>
+        <button id="btn-close-sheets-modal" type="button" class="btn-icon" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="sheets-status-banner" class="sheets-banner">
+          Chưa cấu hình Google Sheets. Dán URL Web App Apps Script bên dưới để bắt đầu.
+        </div>
+
+        <form id="sheets-form" class="site-form">
+          <label class="checkline" style="margin-bottom: 12px;">
+            <input id="sheets-enabled" type="checkbox" />
+            <strong>Bật đồng bộ 2 chiều với Google Sheets</strong>
+          </label>
+
+          <div class="field">
+            <label for="sheets-url">Google Apps Script Web App URL</label>
+            <input id="sheets-url" type="url" class="text-input" placeholder="https://script.google.com/macros/s/.../exec" />
+          </div>
+
+          <div class="site-form-grid">
+            <div class="field">
+              <label for="sheets-token">Mã bảo mật (SECRET_TOKEN — tùy chọn)</label>
+              <input id="sheets-token" type="text" class="text-input" placeholder="Để trống nếu không đặt trong Code.gs" />
+            </div>
+            <div class="field">
+              <label for="sheets-machine">Tên máy (ghi vào cột Máy chạy)</label>
+              <input id="sheets-machine" type="text" class="text-input" placeholder="Ví dụ: May-Kho-01" />
+            </div>
+          </div>
+
+          <div class="checks checks-compact">
+            <label class="checkline">
+              <input id="sheets-auto-pull" type="checkbox" checked />
+              <span>Tự kéo lịch sử từ Sheet trước khi upload (nhiều máy dùng chung, tránh upload trùng)</span>
+            </label>
+            <label class="checkline">
+              <input id="sheets-auto-push" type="checkbox" checked />
+              <span>Tự đẩy log &amp; link CDN lên Sheet sau mỗi batch (có hàng đợi offline khi rớt mạng)</span>
+            </label>
+            <label class="checkline">
+              <input id="sheets-push-failed" type="checkbox" checked />
+              <span>Ghi cả ảnh thất bại lên Sheet để dễ lọc &amp; theo dõi</span>
+            </label>
+          </div>
+
+          <div class="site-form-footer">
+            <button id="btn-sheets-test" type="button" class="btn">Kiểm tra kết nối</button>
+            <button id="btn-sheets-save" type="submit" class="btn btn-primary">Lưu cấu hình</button>
+          </div>
+          <p id="sheets-form-msg" class="sheets-form-msg hidden" role="status"></p>
+        </form>
+
+        <div class="sheets-sync-box">
+          <div class="sheets-sync-head">
+            <strong>Thao tác đồng bộ thủ công</strong>
+            <span>Mỗi cửa hàng tự tạo 1 tab riêng trên Google Sheet + 1 tab <code>Lich_Su_Chay</code>.</span>
+          </div>
+          <div class="sheets-sync-actions">
+            <button id="btn-sheets-pull-shop" type="button" class="btn">⬇ Kéo lịch sử shop đang chọn</button>
+            <button id="btn-sheets-pull-all" type="button" class="btn">⬇ Kéo tất cả các shop</button>
+            <button id="btn-sheets-push-shop" type="button" class="btn">⬆ Đẩy lịch sử shop đang chọn</button>
+            <button id="btn-sheets-push-all" type="button" class="btn">⬆ Đẩy toàn bộ lịch sử lên Sheet</button>
+            <button id="btn-sheets-flush" type="button" class="btn btn-primary hidden">
+              ↻ Đẩy hàng đợi offline (<span id="sheets-pending-count">0</span>)
+            </button>
+          </div>
+        </div>
+
+        <details id="sheets-guide-details" class="sheets-guide">
+          <summary>Hướng dẫn cài đặt 3 phút &amp; Copy mã Apps Script (<code>Code.gs</code>)</summary>
+          <ol class="sheets-guide-steps">
+            <li>Mở file Google Sheet của bạn → chọn <strong>Tiện ích mở rộng (Extensions) → Apps Script</strong>.</li>
+            <li>Xóa đoạn code mẫu, bấm nút <strong>Copy mã Code.gs</strong> bên dưới và dán vào → Lưu (<code>Ctrl + S</code>).</li>
+            <li>(Tùy chọn) Điền <code>SECRET_TOKEN</code> trong code nếu muốn khóa truy cập, rồi điền giống hệt vào ô phía trên.</li>
+            <li>Bấm <strong>Triển khai (Deploy) → Tùy chọn triển khai mới (New deployment)</strong> → chọn loại <strong>Ứng dụng web (Web app)</strong>:
+              <em>Thực thi với tư cách: Tôi (Me)</em> · <em>Người có quyền truy cập: Bất kỳ ai (Anyone)</em>.</li>
+            <li>Copy <strong>URL ứng dụng web</strong> (<code>https://script.google.com/macros/s/.../exec</code>), dán vào ô trên → bấm <strong>Kiểm tra kết nối</strong> → <strong>Lưu cấu hình</strong>.</li>
+          </ol>
+          <div class="sheets-script-bar">
+            <button id="btn-copy-script" type="button" class="btn btn-sm btn-primary">📋 Copy toàn bộ mã Code.gs</button>
+            <span class="hint">File gốc lưu tại <code>google-apps-script/Code.gs</code></span>
+          </div>
+          <pre id="sheets-script-preview" class="sheets-script-preview">Đang tải mã mẫu...</pre>
+        </details>
       </div>
     </div>
   </div>

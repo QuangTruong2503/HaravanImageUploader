@@ -1,4 +1,5 @@
 import { defaultFolderOrganizer } from './folderOrganizer.mjs';
+import { defaultGoogleSheetsSync } from './googleSheetsSync.mjs';
 import { openLocalFolder, pickLocalFolder } from './haravanFolderPicker.mjs';
 import { defaultHaravanSitesStore } from './haravanSitesStore.mjs';
 import { defaultHaravanUploader } from './haravanUploader.mjs';
@@ -65,6 +66,7 @@ export function createApiMiddleware(
   service = defaultHaravanUploader,
   {
     sitesStore = defaultHaravanSitesStore,
+    sheetsSync = defaultGoogleSheetsSync,
     pickFolder = pickLocalFolder,
     organizer = defaultFolderOrganizer,
     openFolder = openLocalFolder,
@@ -72,6 +74,9 @@ export function createApiMiddleware(
 ) {
   if (typeof service?.setSitesStore === 'function') {
     service.setSitesStore(sitesStore);
+  }
+  if (typeof service?.setSheetsSync === 'function') {
+    service.setSheetsSync(sheetsSync);
   }
 
   return async function apiMiddleware(req, res, next) {
@@ -230,6 +235,87 @@ export function createApiMiddleware(
           res.setHeader('Cache-Control', 'no-store');
           res.end(exported.body);
           return;
+        }
+
+        // ---------- Google Sheets 2-Way Sync API ----------
+        if (req.method === 'GET' && pathname === '/api/haravan/sheets/status') {
+          return sendJson(res, 200, { ok: true, ...sheetsSync.getStatus() });
+        }
+
+        if (req.method === 'PUT' && pathname === '/api/haravan/sheets/config') {
+          const body = await readJsonBody(req);
+          sheetsSync.updateConfig({
+            enabled: body.enabled,
+            webAppUrl: body.webAppUrl,
+            secretToken: body.secretToken,
+            machineName: body.machineName,
+            autoPushBatch: body.autoPushBatch,
+            autoPullBeforeUpload: body.autoPullBeforeUpload,
+            pushFailedRows: body.pushFailedRows,
+          });
+          service.emitState?.();
+          return sendJson(res, 200, { ok: true, ...sheetsSync.getStatus() });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/haravan/sheets/test') {
+          const body = await readJsonBody(req);
+          const result = await sheetsSync.testConnection({
+            webAppUrl: body.webAppUrl,
+            secretToken: body.secretToken,
+          });
+          return sendJson(res, 200, { ...result, status: sheetsSync.getStatus() });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/haravan/sheets/pull') {
+          const body = await readJsonBody(req);
+          const site = body.shopUrl ? sitesStore.findByShopUrl?.(body.shopUrl) : null;
+          const result = await sheetsSync.pullHistoryIntoStore({
+            historyPath: service.historyPath,
+            sitesStore,
+            shopUrl: body.shopUrl || null,
+            shopName: body.shopName || site?.name || '',
+            cdnShopId: body.cdnShopId || site?.cdn_shop_id || '',
+            scope: body.scope || (body.shopUrl ? 'shop' : 'all'),
+          });
+          service.emitState?.();
+          return sendJson(res, 200, {
+            ...result,
+            sites: sitesStore.list(),
+            historySummary: service.getHistorySummary?.() || null,
+            sheetsStatus: sheetsSync.getStatus(),
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/haravan/sheets/push-local') {
+          const body = await readJsonBody(req);
+          const site = body.shopUrl ? sitesStore.findByShopUrl?.(body.shopUrl) : null;
+          const result = await sheetsSync.pushLocalHistoryToSheet({
+            historyPath: service.historyPath,
+            sitesStore,
+            shopUrl: body.shopUrl || null,
+            shopName: body.shopName || site?.name || '',
+            scope: body.scope || (body.shopUrl ? 'shop' : 'all'),
+            chunkSize: body.chunkSize,
+          });
+          service.emitState?.();
+          return sendJson(res, 200, {
+            ...result,
+            sheetsStatus: sheetsSync.getStatus(),
+          });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/haravan/sheets/flush') {
+          const result = await sheetsSync.flushPendingQueue();
+          service.emitState?.();
+          return sendJson(res, 200, {
+            ...result,
+            sheetsStatus: sheetsSync.getStatus(),
+          });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/haravan/sheets/script') {
+          const code = sheetsSync.getAppsScriptSource();
+          return sendJson(res, 200, { ok: true, code });
         }
       }
 

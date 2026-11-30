@@ -1136,6 +1136,7 @@ export class HaravanUploaderService extends EventEmitter {
     this.fetchImpl = options.fetchImpl !== undefined ? options.fetchImpl : globalThis.fetch;
     this.customVerifyOnServer = options.verifyOnServer || null;
     this.sitesStore = options.sitesStore || null;
+    this.sheetsSync = options.sheetsSync || null;
 
     this.loginContext = null;
     this.loginProcess = null;
@@ -1147,6 +1148,10 @@ export class HaravanUploaderService extends EventEmitter {
 
   setSitesStore(sitesStore) {
     this.sitesStore = sitesStore || null;
+  }
+
+  setSheetsSync(sheetsSync) {
+    this.sheetsSync = sheetsSync || null;
   }
 
   getSitesList() {
@@ -1244,6 +1249,7 @@ export class HaravanUploaderService extends EventEmitter {
     const summary = getHistoryStoreSummary(store);
     const activeOrigin = getShopOriginKey(this.state.shopUrl || DEFAULT_HARAVAN_FILES_URL);
     const shopInfo = summary.byShop[activeOrigin] || null;
+    const sheetsPending = this.sheetsSync ? this.sheetsSync.loadPendingQueue().length : 0;
     return {
       ...this.state,
       shopCdnShopId: shopInfo?.cdnShopId || this.state.shopCdnShopId || null,
@@ -1251,6 +1257,8 @@ export class HaravanUploaderService extends EventEmitter {
       totalHistoryCount: summary.totalCount,
       historyByShop: summary.byShop,
       unassignedCdnBuckets: summary.unassigned,
+      sheetsEnabled: Boolean(this.sheetsSync?.isEnabled?.()),
+      sheetsPendingBatches: sheetsPending,
       loginWindowOpen: Boolean(this.loginContext || this.loginProcess),
     };
   }
@@ -2126,7 +2134,103 @@ export class HaravanUploaderService extends EventEmitter {
   }) {
     let context = null;
     let detachDiscovery = null;
+    let activeHistoryStore = historyStore;
+    const shopOrigin = new URL(shopUrl).origin;
+    const siteMeta = this.sitesStore?.findByShopUrl?.(shopUrl) || null;
+    const shopName = siteMeta?.name || shopOrigin.replace(/^https?:\/\//i, '');
+    const sheetsEnabled = Boolean(this.sheetsSync?.isEnabled?.());
+    const sheetsCfg = sheetsEnabled ? this.sheetsSync.getConfig() : null;
+
+    const pushBatchToSheets = async (rows) => {
+      if (!sheetsEnabled || !sheetsCfg?.autoPushBatch || !rows.length) return;
+      try {
+        const res = await this.sheetsSync.pushBatchRows({
+          shopUrl,
+          shopName,
+          cdnShopId: this.state.shopCdnShopId || siteMeta?.cdn_shop_id || '',
+          rows,
+        });
+        if (res?.queued) {
+          this.pushLog({
+            level: 'warning',
+            message: `Tạm chưa đồng bộ ${rows.length} dòng lên Google Sheets (đã đưa vào hàng đợi offline): ${res.error || 'Lỗi mạng'}`,
+          });
+        } else if (res?.ok && this.sheetsSync.loadPendingQueue().length > 0) {
+          await this.sheetsSync.flushPendingQueue();
+        }
+      } catch {
+        // Never interrupt Haravan uploads due to Sheets sync issues
+      }
+    };
+
     try {
+      let activeQueue = [...queueFiles];
+
+      // 2-Way Google Sheets Sync: Pull latest history from Sheet before launching browser so other PCs' uploads are skipped
+      if (sheetsEnabled && sheetsCfg?.autoPullBeforeUpload && !retryFailedOnly && !this.abortFlag) {
+        this.state.phase = 'syncing_sheets';
+        this.pushLog({
+          level: 'info',
+          message: `Đang kéo lịch sử mới nhất từ Google Sheets cho "${shopName}"...`,
+        });
+        try {
+          const pullRes = await this.sheetsSync.pullHistoryIntoStore({
+            historyPath: this.historyPath,
+            sitesStore: this.sitesStore,
+            shopUrl,
+            shopName,
+            cdnShopId: this.state.shopCdnShopId || siteMeta?.cdn_shop_id || '',
+            scope: 'shop',
+          });
+          activeHistoryStore = this.loadHistoryStore();
+          if (skipUploaded) {
+            const refreshedShopFiles = getShopHistoryFiles(activeHistoryStore, shopUrl);
+            let skippedFromSheet = 0;
+            const filtered = [];
+            for (const file of activeQueue) {
+              if (findHistoryMatchInShop(refreshedShopFiles, file.fileName)) {
+                skippedFromSheet++;
+              } else {
+                filtered.push(file);
+              }
+            }
+            if (skippedFromSheet > 0) {
+              activeQueue = filtered;
+              this.state.skippedCount += skippedFromSheet;
+              this.state.pendingTotal = activeQueue.length;
+              this.state.totalBatches = Math.ceil(activeQueue.length / batchSize);
+              this.pushLog({
+                level: 'skip',
+                message: `Google Sheets: đã đồng bộ +${pullRes.addedCount} ảnh mới và bỏ qua thêm ${skippedFromSheet} ảnh máy khác đã tải lên "${shopName}".`,
+              });
+            } else if (pullRes.addedCount > 0) {
+              this.pushLog({
+                level: 'info',
+                message: `Google Sheets: đã đồng bộ +${pullRes.addedCount} ảnh mới vào lịch sử cục bộ của "${shopName}".`,
+              });
+            }
+          }
+          this.flushHistoryAndProgress(activeHistoryStore, shopUrl, false);
+
+          if (!activeQueue.length) {
+            this.state.percent = 100;
+            this.state.phase = null;
+            this.state.status = 'completed';
+            this.state.finishedAt = new Date().toISOString();
+            this.pushLog({
+              level: 'skip',
+              message: `Tất cả ảnh đã có trên Google Sheets cho "${shopName}". Không cần tải lên thêm.`,
+            });
+            return;
+          }
+        } catch (err) {
+          this.pushLog({
+            level: 'warning',
+            message: `Không kéo được lịch sử từ Google Sheets (${err instanceof Error ? err.message : String(err)}). Tiếp tục dùng lịch sử cục bộ.`,
+          });
+        }
+      }
+
       fs.mkdirSync(this.profileDir, { recursive: true });
       const launchOptions = {
         headless,
@@ -2138,7 +2242,6 @@ export class HaravanUploaderService extends EventEmitter {
       context = await this.launchContext(this.profileDir, launchOptions);
 
       const page = context.pages()[0] || await context.newPage();
-      const shopOrigin = new URL(shopUrl).origin;
       const discoveryHandle = this.attachHaravanDiscovery(page, shopOrigin);
       const { discovery } = discoveryHandle;
       detachDiscovery = discoveryHandle.detach;
@@ -2164,15 +2267,13 @@ export class HaravanUploaderService extends EventEmitter {
       const fileInput = page.locator('input[type="file"]').first();
       await fileInput.waitFor({ state: 'attached', timeout: 30000 });
 
-      let activeQueue = [...queueFiles];
-
       // Auto-detect this shop's CDN ID from Haravan Files page / API and claim any legacy history belonging to this shop
       const detectedPrefix = discovery.cdnPrefix || await this.discoverCdnPrefixFromPage(page, discovery);
       const detectedCdnShopId = extractCdnShopId(detectedPrefix) || knownCdnShopId;
       if (detectedCdnShopId) {
-        const claimRes = this.bindDetectedCdnShopId(historyStore, shopUrl, detectedCdnShopId);
+        const claimRes = this.bindDetectedCdnShopId(activeHistoryStore, shopUrl, detectedCdnShopId);
         if (claimRes.changed) {
-          saveUploadHistoryStore(this.historyPath, historyStore);
+          saveUploadHistoryStore(this.historyPath, activeHistoryStore);
         }
         if (claimRes.claimedCount > 0) {
           this.pushLog({
@@ -2180,7 +2281,7 @@ export class HaravanUploaderService extends EventEmitter {
             message: `Đã tự động nhận diện mã CDN ${detectedCdnShopId} và ghép ${claimRes.claimedCount} ảnh lịch sử vào đúng cửa hàng này.`,
           });
           if (!retryFailedOnly && skipUploaded) {
-            const refreshedShopFiles = getShopHistoryFiles(historyStore, shopUrl);
+            const refreshedShopFiles = getShopHistoryFiles(activeHistoryStore, shopUrl);
             let newlySkipped = 0;
             const filteredQueue = [];
             for (const file of activeQueue) {
@@ -2201,7 +2302,7 @@ export class HaravanUploaderService extends EventEmitter {
               });
             }
           }
-          this.flushHistoryAndProgress(historyStore, shopUrl, false);
+          this.flushHistoryAndProgress(activeHistoryStore, shopUrl, false);
         }
       }
 
@@ -2228,17 +2329,30 @@ export class HaravanUploaderService extends EventEmitter {
         );
 
         let preHistoryDirty = false;
+        const preSheetRows = [];
         for (const item of verified) {
-          this.recordUploadedFile(historyStore, shopUrl, discovery, item.file, item.record, {
+          const msg = item.method === 'cdn_head'
+            ? 'Ảnh đã có trên CDN Haravan từ lần trước — tự động lưu URL, không tải trùng'
+            : 'Ảnh đã có trên máy chủ Haravan từ lần trước — tự động lưu URL, không tải trùng';
+          this.recordUploadedFile(activeHistoryStore, shopUrl, discovery, item.file, item.record, {
             level: 'verified',
             verified: true,
-            message: item.method === 'cdn_head'
-              ? 'Ảnh đã có trên CDN Haravan từ lần trước — tự động lưu URL, không tải trùng'
-              : 'Ảnh đã có trên máy chủ Haravan từ lần trước — tự động lưu URL, không tải trùng',
+            message: msg,
+          });
+          preSheetRows.push({
+            fileName: item.file.fileName,
+            relativePath: item.file.relativePath,
+            url: item.record.url,
+            id: item.record.id ?? '',
+            uploadedAt: item.record.createdDate || new Date().toISOString(),
+            status: 'Đã xác minh',
+            note: msg,
+            cdnShopId: extractCdnShopId(item.record.url) || this.state.shopCdnShopId || '',
           });
           preHistoryDirty = true;
         }
-        this.flushHistoryAndProgress(historyStore, shopUrl, preHistoryDirty);
+        this.flushHistoryAndProgress(activeHistoryStore, shopUrl, preHistoryDirty);
+        await pushBatchToSheets(preSheetRows);
 
         activeQueue = missing.map((m) => m.file);
         this.state.totalBatches = Math.ceil(activeQueue.length / batchSize);
@@ -2269,11 +2383,12 @@ export class HaravanUploaderService extends EventEmitter {
             level: 'warning',
             message: `Đã dừng an toàn sau batch ${this.state.batchIndex}/${this.state.totalBatches}. Lịch sử đã được lưu.`,
           });
-          return;
+          break;
         }
 
         const batchIndex = Math.floor(i / batchSize) + 1;
         const batchFiles = activeQueue.slice(i, i + batchSize);
+        const batchSheetRows = [];
         this.state.batchIndex = batchIndex;
         this.state.phase = 'uploading';
         this.pushLog({
@@ -2287,18 +2402,40 @@ export class HaravanUploaderService extends EventEmitter {
 
         let historyDirty = false;
         for (const { file, item } of confirmed) {
-          this.recordUploadedFile(historyStore, shopUrl, discovery, file, item, {
+          this.recordUploadedFile(activeHistoryStore, shopUrl, discovery, file, item, {
             level: 'success',
             message: 'Tải lên thành công',
+          });
+          batchSheetRows.push({
+            fileName: file?.fileName || item.fileName || 'unknown',
+            relativePath: file?.relativePath || item.fileName || 'unknown',
+            url: item.url,
+            id: item.id ?? '',
+            uploadedAt: item.createdDate || new Date().toISOString(),
+            status: 'Thành công',
+            note: '',
+            cdnShopId: extractCdnShopId(item.url) || this.state.shopCdnShopId || '',
           });
           historyDirty = true;
         }
 
         for (const { file, error } of definiteFailed) {
           this.recordFailedFile(file, error);
+          if (sheetsCfg?.pushFailedRows) {
+            batchSheetRows.push({
+              fileName: file.fileName,
+              relativePath: file.relativePath,
+              url: '',
+              id: '',
+              uploadedAt: new Date().toISOString(),
+              status: 'Thất bại',
+              note: error || 'Upload thất bại',
+              cdnShopId: this.state.shopCdnShopId || '',
+            });
+          }
         }
 
-        this.flushHistoryAndProgress(historyStore, shopUrl, historyDirty);
+        this.flushHistoryAndProgress(activeHistoryStore, shopUrl, historyDirty);
         historyDirty = false;
 
         // Layer 2: Verify uncertain files against Haravan server before treating as failed
@@ -2323,18 +2460,29 @@ export class HaravanUploaderService extends EventEmitter {
 
           for (const item of verifyResult.verified) {
             verifiedInBatch++;
-            this.recordUploadedFile(historyStore, shopUrl, discovery, item.file, item.record, {
+            const note = item.method === 'cdn_head'
+              ? 'Mất phản hồi mạng nhưng đã xác minh ảnh tồn tại trên CDN Haravan'
+              : 'Mất phản hồi mạng nhưng đã xác minh ảnh đã lên máy chủ Haravan';
+            this.recordUploadedFile(activeHistoryStore, shopUrl, discovery, item.file, item.record, {
               level: 'verified',
               verified: true,
-              message: item.method === 'cdn_head'
-                ? 'Mất phản hồi mạng nhưng đã xác minh ảnh tồn tại trên CDN Haravan'
-                : 'Mất phản hồi mạng nhưng đã xác minh ảnh đã lên máy chủ Haravan',
+              message: note,
+            });
+            batchSheetRows.push({
+              fileName: item.file.fileName,
+              relativePath: item.file.relativePath,
+              url: item.record.url,
+              id: item.record.id ?? '',
+              uploadedAt: item.record.createdDate || new Date().toISOString(),
+              status: 'Đã xác minh',
+              note,
+              cdnShopId: extractCdnShopId(item.record.url) || this.state.shopCdnShopId || '',
             });
             historyDirty = true;
           }
 
           stillMissing = verifyResult.missing;
-          this.flushHistoryAndProgress(historyStore, shopUrl, historyDirty);
+          this.flushHistoryAndProgress(activeHistoryStore, shopUrl, historyDirty);
           historyDirty = false;
 
           if (verifiedInBatch > 0 && stillMissing.length === 0) {
@@ -2400,19 +2548,42 @@ export class HaravanUploaderService extends EventEmitter {
 
               let subDirty = false;
               for (const { file, item } of retryClassified.confirmed) {
-                this.recordUploadedFile(historyStore, shopUrl, discovery, file, item, {
+                const note = `Tải lại tự động thành công (lần ${round})`;
+                this.recordUploadedFile(activeHistoryStore, shopUrl, discovery, file, item, {
                   level: 'success',
                   retried: true,
-                  message: `Tải lại tự động thành công (lần ${round})`,
+                  message: note,
+                });
+                batchSheetRows.push({
+                  fileName: file?.fileName || item.fileName || 'unknown',
+                  relativePath: file?.relativePath || item.fileName || 'unknown',
+                  url: item.url,
+                  id: item.id ?? '',
+                  uploadedAt: item.createdDate || new Date().toISOString(),
+                  status: 'Thành công',
+                  note,
+                  cdnShopId: extractCdnShopId(item.url) || this.state.shopCdnShopId || '',
                 });
                 subDirty = true;
               }
 
               for (const { file, error } of retryClassified.definiteFailed) {
                 this.recordFailedFile(file, error);
+                if (sheetsCfg?.pushFailedRows) {
+                  batchSheetRows.push({
+                    fileName: file.fileName,
+                    relativePath: file.relativePath,
+                    url: '',
+                    id: '',
+                    uploadedAt: new Date().toISOString(),
+                    status: 'Thất bại',
+                    note: error || 'Upload thất bại',
+                    cdnShopId: this.state.shopCdnShopId || '',
+                  });
+                }
               }
 
-              this.flushHistoryAndProgress(historyStore, shopUrl, subDirty);
+              this.flushHistoryAndProgress(activeHistoryStore, shopUrl, subDirty);
               subDirty = false;
 
               if (retryClassified.uncertain.length > 0) {
@@ -2427,18 +2598,29 @@ export class HaravanUploaderService extends EventEmitter {
                 });
 
                 for (const item of subVerify.verified) {
-                  this.recordUploadedFile(historyStore, shopUrl, discovery, item.file, item.record, {
+                  const note = item.method === 'cdn_head'
+                    ? `Tải lại lần ${round}: mất phản hồi nhưng đã xác minh ảnh có trên CDN Haravan`
+                    : `Tải lại lần ${round}: mất phản hồi nhưng đã xác minh ảnh đã lên máy chủ Haravan`;
+                  this.recordUploadedFile(activeHistoryStore, shopUrl, discovery, item.file, item.record, {
                     level: 'verified',
                     verified: true,
                     retried: true,
-                    message: item.method === 'cdn_head'
-                      ? `Tải lại lần ${round}: mất phản hồi nhưng đã xác minh ảnh có trên CDN Haravan`
-                      : `Tải lại lần ${round}: mất phản hồi nhưng đã xác minh ảnh đã lên máy chủ Haravan`,
+                    message: note,
+                  });
+                  batchSheetRows.push({
+                    fileName: item.file.fileName,
+                    relativePath: item.file.relativePath,
+                    url: item.record.url,
+                    id: item.record.id ?? '',
+                    uploadedAt: item.record.createdDate || new Date().toISOString(),
+                    status: 'Đã xác minh',
+                    note,
+                    cdnShopId: extractCdnShopId(item.record.url) || this.state.shopCdnShopId || '',
                   });
                   subDirty = true;
                 }
 
-                this.flushHistoryAndProgress(historyStore, shopUrl, subDirty);
+                this.flushHistoryAndProgress(activeHistoryStore, shopUrl, subDirty);
                 nextPendingRetry.push(...subVerify.missing);
               }
             }
@@ -2455,9 +2637,22 @@ export class HaravanUploaderService extends EventEmitter {
             ? `Đã đối soát Haravan & thử lại ${this.autoRetryMax} lần nhưng không thành công (${error})`
             : `Đã đối soát Haravan nhưng không thấy ảnh trên server (${error})`;
           this.recordFailedFile(file, finalMsg);
+          if (sheetsCfg?.pushFailedRows) {
+            batchSheetRows.push({
+              fileName: file.fileName,
+              relativePath: file.relativePath,
+              url: '',
+              id: '',
+              uploadedAt: new Date().toISOString(),
+              status: 'Thất bại',
+              note: finalMsg,
+              cdnShopId: this.state.shopCdnShopId || '',
+            });
+          }
         }
 
-        this.flushHistoryAndProgress(historyStore, shopUrl, historyDirty);
+        this.flushHistoryAndProgress(activeHistoryStore, shopUrl, historyDirty);
+        await pushBatchToSheets(batchSheetRows);
 
         const hasMoreBatches = i + batchSize < activeQueue.length;
         if (hasMoreBatches && !this.abortFlag && this.batchDelayMs > 0) {
@@ -2465,21 +2660,42 @@ export class HaravanUploaderService extends EventEmitter {
         }
       }
 
-      this.state.percent = 100;
-      this.state.phase = null;
-      this.state.status = this.abortFlag ? 'stopped' : 'completed';
-      this.state.finishedAt = new Date().toISOString();
-      const summaryParts = [
-        `Thành công: ${this.state.uploadedCount}`,
-        ...(this.state.verifiedCount > 0 ? [`Xác minh lại từ server: ${this.state.verifiedCount}`] : []),
-        ...(this.state.retriedSuccessCount > 0 ? [`Tự thử lại thành công: ${this.state.retriedSuccessCount}`] : []),
-        `Thất bại: ${this.state.failedCount}`,
-        `Bỏ qua: ${this.state.skippedCount}`,
-      ];
-      this.pushLog({
-        level: this.state.failedCount > 0 ? 'warning' : 'success',
-        message: `Hoàn tất! ${summaryParts.join(', ')}.`,
-      });
+      if (this.state.status !== 'stopped') {
+        this.state.percent = 100;
+        this.state.phase = null;
+        this.state.status = this.abortFlag ? 'stopped' : 'completed';
+        this.state.finishedAt = new Date().toISOString();
+        const summaryParts = [
+          `Thành công: ${this.state.uploadedCount}`,
+          ...(this.state.verifiedCount > 0 ? [`Xác minh lại từ server: ${this.state.verifiedCount}`] : []),
+          ...(this.state.retriedSuccessCount > 0 ? [`Tự thử lại thành công: ${this.state.retriedSuccessCount}`] : []),
+          `Thất bại: ${this.state.failedCount}`,
+          `Bỏ qua: ${this.state.skippedCount}`,
+        ];
+        this.pushLog({
+          level: this.state.failedCount > 0 ? 'warning' : 'success',
+          message: `Hoàn tất! ${summaryParts.join(', ')}.`,
+        });
+      }
+
+      if (sheetsEnabled && sheetsCfg?.autoPushBatch) {
+        await this.sheetsSync.pushRunSummary({
+          startedAt: this.state.startedAt,
+          finishedAt: this.state.finishedAt,
+          shopName,
+          shopUrl,
+          shopOrigin,
+          cdnShopId: this.state.shopCdnShopId || siteMeta?.cdn_shop_id || '',
+          status: this.state.status,
+          total: this.state.total,
+          uploadedCount: this.state.uploadedCount,
+          verifiedCount: this.state.verifiedCount,
+          retriedSuccessCount: this.state.retriedSuccessCount,
+          failedCount: this.state.failedCount,
+          skippedCount: this.state.skippedCount,
+          folderPath: this.state.folderPath,
+        });
+      }
     } catch (err) {
       this.state.status = 'error';
       this.state.phase = null;
