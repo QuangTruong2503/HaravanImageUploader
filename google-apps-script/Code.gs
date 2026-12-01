@@ -96,13 +96,39 @@ function ensureSheetWithHeaders(ss, sheetName, headers) {
   return sheet;
 }
 
+function getSheetVersion(sheetName) {
+  try {
+    var props = PropertiesService.getDocumentProperties();
+    return String(props.getProperty('ver_' + sheetName) || '1');
+  } catch (e) {
+    return '1';
+  }
+}
+
+function bumpSheetVersion(sheetName) {
+  var nextVer = String(new Date().getTime());
+  try {
+    var props = PropertiesService.getDocumentProperties();
+    props.setProperty('ver_' + sheetName, nextVer);
+  } catch (e) {}
+  return nextVer;
+}
+
 function resolveShopTab(ss, shopOrigin, cdnShopId, shopName, createIfMissing) {
-  var indexSheet = ensureSheetWithHeaders(ss, INDEX_SHEET_NAME, INDEX_HEADERS);
+  var indexSheet = createIfMissing
+    ? ensureSheetWithHeaders(ss, INDEX_SHEET_NAME, INDEX_HEADERS)
+    : ss.getSheetByName(INDEX_SHEET_NAME);
+  if (!indexSheet) {
+    return { sheet: null, sheetName: null, shopOrigin: '', cdnShopId: '' };
+  }
+
   var lastRow = indexSheet.getLastRow();
   var normOrigin = String(shopOrigin || '').trim().toLowerCase();
   var normCdn = String(cdnShopId || '').trim();
   var existingTabName = null;
   var existingRowIdx = -1;
+  var matchedOrigin = normOrigin;
+  var matchedCdn = normCdn;
 
   if (lastRow > 1) {
     var rows = indexSheet.getRange(2, 1, lastRow - 1, INDEX_HEADERS.length).getValues();
@@ -113,6 +139,8 @@ function resolveShopTab(ss, shopOrigin, cdnShopId, shopName, createIfMissing) {
       if ((normOrigin && rOrigin === normOrigin) || (normCdn && rCdn === normCdn)) {
         existingTabName = rTab;
         existingRowIdx = i + 2;
+        matchedOrigin = rOrigin || normOrigin;
+        matchedCdn = rCdn || normCdn;
         break;
       }
     }
@@ -121,7 +149,8 @@ function resolveShopTab(ss, shopOrigin, cdnShopId, shopName, createIfMissing) {
   var nowIso = new Date().toISOString();
 
   if (existingTabName) {
-    if (existingRowIdx > 1) {
+    // Only update Danh_Sach_Shop timestamp on write operations (avoid extra read+write on pull)
+    if (createIfMissing && existingRowIdx > 1) {
       var currentVals = indexSheet.getRange(existingRowIdx, 1, 1, INDEX_HEADERS.length).getValues()[0];
       var nextOrigin = normOrigin || currentVals[0];
       var nextCdn = normCdn || currentVals[1];
@@ -134,11 +163,11 @@ function resolveShopTab(ss, shopOrigin, cdnShopId, shopName, createIfMissing) {
     if (!sheet && createIfMissing) {
       sheet = ensureSheetWithHeaders(ss, existingTabName, SHOP_HEADERS);
     }
-    return { sheet: sheet, sheetName: existingTabName };
+    return { sheet: sheet, sheetName: existingTabName, shopOrigin: matchedOrigin, cdnShopId: matchedCdn };
   }
 
   if (!createIfMissing) {
-    return { sheet: null, sheetName: null };
+    return { sheet: null, sheetName: null, shopOrigin: normOrigin, cdnShopId: normCdn };
   }
 
   var baseLabel = shopName || normOrigin.replace(/^https?:\/\//i, '') || ('CDN_' + normCdn);
@@ -151,7 +180,7 @@ function resolveShopTab(ss, shopOrigin, cdnShopId, shopName, createIfMissing) {
 
   var newSheet = ensureSheetWithHeaders(ss, candidate, SHOP_HEADERS);
   indexSheet.appendRow([normOrigin, normCdn, shopName || candidate, candidate, nowIso]);
-  return { sheet: newSheet, sheetName: candidate };
+  return { sheet: newSheet, sheetName: candidate, shopOrigin: normOrigin, cdnShopId: normCdn };
 }
 
 function handlePing(ss) {
@@ -247,6 +276,12 @@ function handlePushBatch(ss, payload) {
     sheet.getRange(startRow, 1, toAppend.length, SHOP_HEADERS.length).setValues(toAppend);
   }
 
+  // Only bump version when existing rows were modified in-place;
+  // pure appends keep the same version so clients can incrementally pull only new tail rows.
+  if (updated > 0) {
+    bumpSheetVersion(resolved.sheetName);
+  }
+
   return {
     ok: true,
     sheetName: resolved.sheetName,
@@ -277,29 +312,94 @@ function handlePushRunSummary(ss, payload) {
   return { ok: true, sheetName: RUN_LOG_SHEET_NAME };
 }
 
-function readSuccessfulRowsFromSheet(sheet, fallbackOrigin, fallbackCdnId) {
+function readSuccessfulRowsFromSheet(sheet, fallbackOrigin, fallbackCdnId, options) {
+  var opts = options || {};
   var out = [];
   if (!sheet) return out;
-  var lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return out;
-  var values = sheet.getRange(2, 1, lastRow - 1, SHOP_HEADERS.length).getValues();
+  var lastRow = opts.lastRow !== undefined ? opts.lastRow : sheet.getLastRow();
+  var startRow = opts.startRow && opts.startRow >= 2 ? opts.startRow : 2;
+  if (lastRow < startRow) return out;
+
+  var compact = Boolean(opts.compact);
+  // Compact grouped mode only needs columns 1..6 (relativePath, fileName, url, id, status, uploadedAt)
+  var colCount = compact ? 6 : 9;
+  var values = sheet.getRange(startRow, 1, lastRow - startRow + 1, colCount).getValues();
+
   for (var i = 0; i < values.length; i++) {
     var row = values[i];
     var fileName = String(row[1] || '').trim();
     var url = String(row[2] || '').trim();
     if (!fileName || !url) continue;
-    // Compact tuple: [fileName, url, id, uploadedAt, relativePath, shopOrigin, cdnShopId]
-    out.push([
-      fileName,
-      url,
-      row[3] !== '' && row[3] !== null ? row[3] : null,
-      String(row[5] || ''),
-      String(row[0] || fileName),
-      String(row[7] || fallbackOrigin || '').trim().toLowerCase(),
-      String(row[8] || fallbackCdnId || '').trim()
-    ]);
+    var rowId = row[3] !== '' && row[3] !== null ? row[3] : null;
+    var uploadedAt = String(row[5] || '');
+    var relPath = String(row[0] || fileName);
+    if (compact) {
+      // Compact 5-tuple (shopOrigin & cdnShopId are provided once at the group level)
+      out.push([fileName, url, rowId, uploadedAt, relPath]);
+    } else {
+      // Legacy 7-tuple: [fileName, url, id, uploadedAt, relativePath, shopOrigin, cdnShopId]
+      out.push([
+        fileName,
+        url,
+        rowId,
+        uploadedAt,
+        relPath,
+        String(row[7] || fallbackOrigin || '').trim().toLowerCase(),
+        String(row[8] || fallbackCdnId || '').trim()
+      ]);
+    }
   }
   return out;
+}
+
+function readShopGroupWithCursor(sheet, sheetName, origin, cdnId, cursors, compact) {
+  if (!sheet) {
+    return {
+      shopOrigin: origin,
+      cdnShopId: cdnId,
+      sheetName: sheetName,
+      lastRow: 0,
+      sheetVersion: '1',
+      incremental: false,
+      rows: []
+    };
+  }
+
+  var lastRow = sheet.getLastRow();
+  var sheetVersion = getSheetVersion(sheetName);
+  var cursor = (cursors && origin && cursors[origin]) ? cursors[origin] : null;
+  var cursorLastRow = cursor ? Number(cursor.lastRow || 0) : 0;
+  var cursorVersion = cursor ? String(cursor.sheetVersion || '') : '';
+
+  var canIncremental = cursorLastRow > 1 && cursorLastRow <= lastRow && cursorVersion === sheetVersion;
+  var rows;
+  if (canIncremental) {
+    if (cursorLastRow === lastRow) {
+      rows = [];
+    } else {
+      rows = readSuccessfulRowsFromSheet(sheet, origin, cdnId, {
+        startRow: cursorLastRow + 1,
+        lastRow: lastRow,
+        compact: compact
+      });
+    }
+  } else {
+    rows = readSuccessfulRowsFromSheet(sheet, origin, cdnId, {
+      startRow: 2,
+      lastRow: lastRow,
+      compact: compact
+    });
+  }
+
+  return {
+    shopOrigin: origin,
+    cdnShopId: cdnId,
+    sheetName: sheetName,
+    lastRow: lastRow,
+    sheetVersion: sheetVersion,
+    incremental: canIncremental,
+    rows: rows
+  };
 }
 
 function handlePull(ss, payload) {
@@ -307,9 +407,10 @@ function handlePull(ss, payload) {
   var shopOrigin = String(payload.shopOrigin || '').trim().toLowerCase();
   var cdnShopId = String(payload.cdnShopId || '').trim();
   var shopName = String(payload.shopName || '').trim();
+  var useGrouped = String(payload.format || '').toLowerCase() === 'grouped';
+  var cursors = (payload.cursors && typeof payload.cursors === 'object') ? payload.cursors : {};
 
-  var rows = [];
-
+  var targets = [];
   if (scope === 'all') {
     var indexSheet = ss.getSheetByName(INDEX_SHEET_NAME);
     if (indexSheet && indexSheet.getLastRow() > 1) {
@@ -319,16 +420,51 @@ function handlePull(ss, payload) {
         var rCdn = String(idxRows[i][1] || '').trim();
         var rTab = String(idxRows[i][3] || '').trim();
         if (!rTab) continue;
-        var s = ss.getSheetByName(rTab);
-        var chunk = readSuccessfulRowsFromSheet(s, rOrigin, rCdn);
-        for (var k = 0; k < chunk.length; k++) rows.push(chunk[k]);
+        targets.push({
+          sheet: ss.getSheetByName(rTab),
+          sheetName: rTab,
+          origin: rOrigin,
+          cdnId: rCdn
+        });
       }
     }
   } else {
     var resolved = resolveShopTab(ss, shopOrigin, cdnShopId, shopName, false);
     if (resolved.sheet) {
-      rows = readSuccessfulRowsFromSheet(resolved.sheet, shopOrigin, cdnShopId);
+      targets.push({
+        sheet: resolved.sheet,
+        sheetName: resolved.sheetName,
+        origin: resolved.shopOrigin || shopOrigin,
+        cdnId: resolved.cdnShopId || cdnShopId
+      });
     }
+  }
+
+  if (useGrouped) {
+    var shops = [];
+    var totalCount = 0;
+    for (var g = 0; g < targets.length; g++) {
+      var t = targets[g];
+      var group = readShopGroupWithCursor(t.sheet, t.sheetName, t.origin, t.cdnId, cursors, true);
+      totalCount += group.rows.length;
+      shops.push(group);
+    }
+    return {
+      ok: true,
+      scope: scope,
+      format: 'grouped',
+      count: totalCount,
+      shops: shops,
+      spreadsheetName: ss.getName(),
+      spreadsheetUrl: ss.getUrl()
+    };
+  }
+
+  var rows = [];
+  for (var m = 0; m < targets.length; m++) {
+    var lt = targets[m];
+    var chunk = readSuccessfulRowsFromSheet(lt.sheet, lt.origin, lt.cdnId, { compact: false });
+    for (var k = 0; k < chunk.length; k++) rows.push(chunk[k]);
   }
 
   return {

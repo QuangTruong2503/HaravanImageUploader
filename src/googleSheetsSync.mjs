@@ -82,6 +82,7 @@ export class GoogleSheetsSyncService {
       lastSyncAt: null,
       spreadsheetName: null,
       spreadsheetUrl: null,
+      pullCursors: {},
     };
   }
 
@@ -117,6 +118,7 @@ export class GoogleSheetsSyncService {
       ...(patch.lastSyncAt !== undefined ? { lastSyncAt: patch.lastSyncAt } : {}),
       ...(patch.spreadsheetName !== undefined ? { spreadsheetName: patch.spreadsheetName } : {}),
       ...(patch.spreadsheetUrl !== undefined ? { spreadsheetUrl: patch.spreadsheetUrl } : {}),
+      ...(patch.pullCursors !== undefined ? { pullCursors: patch.pullCursors } : {}),
     };
 
     atomicWriteJson(this.configPath, updated);
@@ -385,6 +387,7 @@ export class GoogleSheetsSyncService {
     shopName = '',
     cdnShopId = null,
     scope = 'shop',
+    forceFull = false,
   } = {}) {
     if (!this.isEnabled()) {
       throw new Error('Chưa bật hoặc chưa cấu hình Google Sheets.');
@@ -394,24 +397,60 @@ export class GoogleSheetsSyncService {
     const normalizedShopUrl = shopUrl ? normalizeHaravanFilesUrl(shopUrl) : null;
     const shopOrigin = normalizedShopUrl ? getShopOriginKey(normalizedShopUrl) : '';
 
-    const result = await this.postToScript({
-      action: 'pull',
-      scope: normalizedScope,
-      shopOrigin,
-      shopName,
-      cdnShopId: cdnShopId || '',
-    });
-
     const sites = typeof sitesStore?.list === 'function' ? sitesStore.list() : [];
     const store = loadUploadHistoryStore(historyPath, { sites });
-    const rows = Array.isArray(result.rows) ? result.rows : [];
+
+    // Build incremental pull cursors only for shops that already have local history
+    const cfg = this.getConfig();
+    const savedCursors = cfg.pullCursors && typeof cfg.pullCursors === 'object' ? cfg.pullCursors : {};
+    const requestCursors = {};
+    if (!forceFull) {
+      if (normalizedScope === 'shop') {
+        const localCount = shopOrigin && store.shops?.[shopOrigin]?.files
+          ? Object.keys(store.shops[shopOrigin].files).length
+          : 0;
+        if (localCount > 0 && savedCursors[shopOrigin]?.lastRow > 1) {
+          requestCursors[shopOrigin] = {
+            lastRow: Number(savedCursors[shopOrigin].lastRow),
+            sheetVersion: String(savedCursors[shopOrigin].sheetVersion || ''),
+          };
+        }
+      } else {
+        for (const [origin, cursor] of Object.entries(savedCursors)) {
+          const localCount = store.shops?.[origin]?.files
+            ? Object.keys(store.shops[origin].files).length
+            : 0;
+          if (localCount > 0 && cursor?.lastRow > 1) {
+            requestCursors[origin] = {
+              lastRow: Number(cursor.lastRow),
+              sheetVersion: String(cursor.sheetVersion || ''),
+            };
+          }
+        }
+      }
+    }
+
+    const pullTimeoutMs = Math.max(this.timeoutMs, normalizedScope === 'all' ? 60000 : 35000);
+    const result = await this.postToScript(
+      {
+        action: 'pull',
+        scope: normalizedScope,
+        shopOrigin,
+        shopName,
+        cdnShopId: cdnShopId || '',
+        format: 'grouped',
+        cursors: requestCursors,
+      },
+      { timeoutMs: pullTimeoutMs },
+    );
 
     let addedCount = 0;
     let updatedCount = 0;
+    let fetchedCount = 0;
     let dirty = false;
     const touchedOrigins = new Set();
 
-    // Build quick lookup from cdnShopId -> site.url for mapping pulled rows accurately
+    // Build quick lookup from cdnShopId / origin -> site for mapping pulled rows accurately
     const siteByCdnId = new Map();
     const siteByOrigin = new Map();
     for (const s of sites) {
@@ -422,58 +461,95 @@ export class GoogleSheetsSyncService {
       }
     }
 
-    for (const tuple of rows) {
-      let fileName;
-      let url;
-      let id;
-      let uploadedAt;
-      let relativePath;
-      let rowOrigin;
-      let rowCdnId;
+    // Per-pull caches to avoid O(N^2) bucket scans & N synchronous disk reads
+    const normalizedUrlCache = new Map();
+    const claimedCdnPairs = new Set();
+    const boundSitePairs = new Set();
+    const bucketCache = new Map();
 
-      if (Array.isArray(tuple)) {
-        [fileName, url, id, uploadedAt, relativePath, rowOrigin, rowCdnId] = tuple;
-      } else if (tuple && typeof tuple === 'object') {
-        ({ fileName, url, id, uploadedAt, relativePath, shopOrigin: rowOrigin, cdnShopId: rowCdnId } = tuple);
-      } else {
-        continue;
+    const resolveCachedShop = (rawOrigin) => {
+      const key = String(rawOrigin || '').trim();
+      if (!key) return null;
+      let cached = normalizedUrlCache.get(key);
+      if (cached === undefined) {
+        if (/^https?:\/\//i.test(key)) {
+          const normUrl = normalizeHaravanFilesUrl(key);
+          cached = { url: normUrl, origin: getShopOriginKey(normUrl) };
+        } else {
+          cached = null;
+        }
+        normalizedUrlCache.set(key, cached);
       }
+      return cached;
+    };
 
+    const mergeRow = (fileName, url, id, uploadedAt, relativePath, rowOrigin, rowCdnId) => {
       if (typeof fileName !== 'string' || !fileName.trim() || typeof url !== 'string' || !url.trim()) {
-        continue;
+        return;
       }
 
+      fetchedCount++;
       const cleanFileName = fileName.trim();
       const cleanUrl = url.trim();
       const derivedCdnId = extractCdnShopId(cleanUrl) || (rowCdnId ? String(rowCdnId).trim() : null);
 
       let targetShopUrl = null;
-      if (rowOrigin && /^https?:\/\//i.test(String(rowOrigin).trim())) {
-        targetShopUrl = normalizeHaravanFilesUrl(String(rowOrigin).trim());
+      let targetOrigin = '';
+
+      const fromRowOrigin = resolveCachedShop(rowOrigin);
+      if (fromRowOrigin) {
+        targetShopUrl = fromRowOrigin.url;
+        targetOrigin = fromRowOrigin.origin;
       } else if (derivedCdnId && siteByCdnId.has(derivedCdnId)) {
-        targetShopUrl = siteByCdnId.get(derivedCdnId).url;
+        const matchedSite = siteByCdnId.get(derivedCdnId);
+        targetShopUrl = matchedSite.url;
+        targetOrigin = getShopOriginKey(matchedSite.url);
       } else if (normalizedScope === 'shop' && normalizedShopUrl) {
         targetShopUrl = normalizedShopUrl;
+        targetOrigin = shopOrigin;
       }
 
-      if (targetShopUrl) {
-        const targetOrigin = getShopOriginKey(targetShopUrl);
+      if (targetShopUrl && targetOrigin) {
         if (derivedCdnId) {
-          const claimRes = claimCdnBucketForShop(store, targetShopUrl, derivedCdnId);
-          if (claimRes.changed) dirty = true;
-          if (typeof sitesStore?.bindCdnShopId === 'function' && siteByOrigin.has(targetOrigin)) {
-            try {
-              sitesStore.bindCdnShopId(targetShopUrl, derivedCdnId);
-            } catch {
-              // ignore conflict
+          const claimKey = `${targetOrigin}|${derivedCdnId}`;
+          if (!claimedCdnPairs.has(claimKey)) {
+            claimedCdnPairs.add(claimKey);
+            const claimRes = claimCdnBucketForShop(store, targetShopUrl, derivedCdnId);
+            if (claimRes.changed) dirty = true;
+            bucketCache.delete(targetOrigin);
+          }
+
+          if (typeof sitesStore?.bindCdnShopId === 'function' && !boundSitePairs.has(claimKey)) {
+            boundSitePairs.add(claimKey);
+            const knownSite = siteByOrigin.get(targetOrigin);
+            if (knownSite && String(knownSite.cdn_shop_id || '') !== derivedCdnId) {
+              try {
+                const updatedSite = sitesStore.bindCdnShopId(targetShopUrl, derivedCdnId);
+                if (updatedSite) {
+                  siteByOrigin.set(targetOrigin, updatedSite);
+                  if (updatedSite.cdn_shop_id) {
+                    siteByCdnId.set(String(updatedSite.cdn_shop_id), updatedSite);
+                  }
+                }
+              } catch {
+                // ignore conflict
+              }
             }
           }
         }
 
-        const bucket = ensureShopBucket(store, targetShopUrl, derivedCdnId);
+        let bucket = bucketCache.get(targetOrigin);
+        if (!bucket) {
+          bucket = ensureShopBucket(store, targetShopUrl, derivedCdnId);
+          bucketCache.set(targetOrigin, bucket);
+        } else if (derivedCdnId && !bucket.cdnShopId) {
+          bucket.cdnShopId = String(derivedCdnId);
+          bucket.cdnPrefix = `https://cdn.hstatic.net/files/${derivedCdnId}/file/`;
+        }
+
         // Never allow cross-shop CDN ID pollution
         if (bucket.cdnShopId && derivedCdnId && bucket.cdnShopId !== derivedCdnId) {
-          continue;
+          return;
         }
 
         const existing = bucket.files[cleanFileName];
@@ -523,6 +599,62 @@ export class GoogleSheetsSyncService {
           dirty = true;
         }
       }
+    };
+
+    const nextCursors = { ...savedCursors };
+    let cursorsChanged = false;
+    let incremental = false;
+
+    if (Array.isArray(result.shops)) {
+      for (const group of result.shops) {
+        if (!group || typeof group !== 'object') continue;
+        const groupOrigin = String(group.shopOrigin || '').trim().toLowerCase();
+        const groupCdnId = String(group.cdnShopId || '').trim();
+        if (group.incremental) incremental = true;
+        if (groupOrigin && Number(group.lastRow) > 1) {
+          nextCursors[groupOrigin] = {
+            lastRow: Number(group.lastRow),
+            sheetVersion: String(group.sheetVersion || ''),
+            sheetName: group.sheetName || null,
+            updatedAt: new Date().toISOString(),
+          };
+          cursorsChanged = true;
+        }
+        const groupRows = Array.isArray(group.rows) ? group.rows : [];
+        for (const tuple of groupRows) {
+          if (Array.isArray(tuple)) {
+            const [fileName, url, id, uploadedAt, relativePath, rowOrigin, rowCdnId] = tuple;
+            mergeRow(fileName, url, id, uploadedAt, relativePath, rowOrigin || groupOrigin, rowCdnId || groupCdnId);
+          } else if (tuple && typeof tuple === 'object') {
+            mergeRow(
+              tuple.fileName,
+              tuple.url,
+              tuple.id,
+              tuple.uploadedAt,
+              tuple.relativePath,
+              tuple.shopOrigin || groupOrigin,
+              tuple.cdnShopId || groupCdnId,
+            );
+          }
+        }
+      }
+    } else if (Array.isArray(result.rows)) {
+      for (const tuple of result.rows) {
+        if (Array.isArray(tuple)) {
+          const [fileName, url, id, uploadedAt, relativePath, rowOrigin, rowCdnId] = tuple;
+          mergeRow(fileName, url, id, uploadedAt, relativePath, rowOrigin, rowCdnId);
+        } else if (tuple && typeof tuple === 'object') {
+          mergeRow(
+            tuple.fileName,
+            tuple.url,
+            tuple.id,
+            tuple.uploadedAt,
+            tuple.relativePath,
+            tuple.shopOrigin,
+            tuple.cdnShopId,
+          );
+        }
+      }
     }
 
     if (dirty) {
@@ -535,14 +667,16 @@ export class GoogleSheetsSyncService {
       lastSyncAt: nowIso,
       ...(result.spreadsheetName ? { spreadsheetName: result.spreadsheetName } : {}),
       ...(result.spreadsheetUrl ? { spreadsheetUrl: result.spreadsheetUrl } : {}),
+      ...(cursorsChanged ? { pullCursors: nextCursors } : {}),
     });
 
     return {
       ok: true,
       scope: normalizedScope,
-      fetchedCount: rows.length,
+      fetchedCount,
       addedCount,
       updatedCount,
+      incremental,
       shopsUpdated: touchedOrigins.size,
       spreadsheetName: result.spreadsheetName || null,
       spreadsheetUrl: result.spreadsheetUrl || null,

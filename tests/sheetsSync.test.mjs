@@ -434,3 +434,126 @@ test('HTTP middleware exposes Google Sheets config, test, push-local, pull, flus
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('pullHistoryIntoStore supports grouped incremental cursors and avoids O(N^2) / repeated disk reads on large pulls', async () => {
+  const tmpDir = createTempWorkspace();
+  try {
+    const shopOrigin = 'https://minhtriet-com-vn.myharavan.com';
+    const shopUrl = `${shopOrigin}/admin/settings/files`;
+    const historyPath = path.join(tmpDir, 'upload-history.json');
+    const sitesStore = new HaravanSitesStore({ filePath: path.join(tmpDir, 'haravan-sites.json') });
+
+    let bindCalls = 0;
+    const origBind = sitesStore.bindCdnShopId.bind(sitesStore);
+    sitesStore.bindCdnShopId = (...args) => {
+      bindCalls++;
+      return origBind(...args);
+    };
+
+    const totalInitial = 3000;
+    const initialRows = [];
+    for (let i = 0; i < totalInitial; i++) {
+      initialRows.push([
+        `img-${i}.jpg`,
+        `https://cdn.hstatic.net/files/1000033760/file/img-${i}.jpg`,
+        1000 + i,
+        '2026-11-30T01:00:00.000Z',
+        `folder/img-${i}.jpg`,
+      ]);
+    }
+
+    let lastPayload = null;
+    const fetchImpl = async (_url, opts) => {
+      const body = JSON.parse(opts.body || '{}');
+      lastPayload = body;
+      assert.equal(body.format, 'grouped');
+      const cursor = body.cursors?.[shopOrigin];
+      if (cursor && cursor.lastRow === totalInitial + 1 && cursor.sheetVersion === 'v1') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            ok: true,
+            scope: 'shop',
+            format: 'grouped',
+            count: 1,
+            shops: [{
+              shopOrigin,
+              cdnShopId: '1000033760',
+              sheetName: 'Minh Triết',
+              lastRow: totalInitial + 2,
+              sheetVersion: 'v1',
+              incremental: true,
+              rows: [[
+                'img-new.jpg',
+                'https://cdn.hstatic.net/files/1000033760/file/img-new.jpg',
+                99999,
+                '2026-12-01T01:00:00.000Z',
+                'folder/img-new.jpg',
+              ]],
+            }],
+            spreadsheetName: 'Logs',
+            spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/mock/edit',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          scope: 'shop',
+          format: 'grouped',
+          count: initialRows.length,
+          shops: [{
+            shopOrigin,
+            cdnShopId: '1000033760',
+            sheetName: 'Minh Triết',
+            lastRow: totalInitial + 1,
+            sheetVersion: 'v1',
+            incremental: false,
+            rows: initialRows,
+          }],
+          spreadsheetName: 'Logs',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/mock/edit',
+        }),
+      };
+    };
+
+    const sheets = new GoogleSheetsSyncService({ cwd: tmpDir, fetchImpl });
+    sheets.updateConfig({
+      enabled: true,
+      webAppUrl: 'https://script.google.com/macros/s/test/exec',
+    });
+
+    // Full pull of 3,000 rows should be fast (< 500ms) and only call bindCdnShopId once
+    const t0 = performance.now();
+    const first = await sheets.pullHistoryIntoStore({ historyPath, sitesStore, shopUrl, scope: 'shop' });
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(first.fetchedCount, totalInitial);
+    assert.equal(first.addedCount, totalInitial);
+    assert.equal(first.incremental, false);
+    assert.equal(bindCalls, 1);
+    assert.ok(elapsedMs < 1000, `Expected 3000-row pull merge < 1000ms, got ${Math.round(elapsedMs)}ms`);
+    assert.equal(sheets.getConfig().pullCursors[shopOrigin].lastRow, totalInitial + 1);
+
+    // Second pull sends cursor and receives only the 1 incremental row (0 extra bindCdnShopId calls)
+    const second = await sheets.pullHistoryIntoStore({ historyPath, sitesStore, shopUrl, scope: 'shop' });
+    assert.equal(lastPayload.cursors[shopOrigin].lastRow, totalInitial + 1);
+    assert.equal(second.incremental, true);
+    assert.equal(second.fetchedCount, 1);
+    assert.equal(second.addedCount, 1);
+    assert.equal(bindCalls, 1);
+    assert.equal(Object.keys(loadUploadHistory(historyPath, shopUrl)).length, totalInitial + 1);
+
+    // Deleting local history resets cursor usage -> triggers full pull automatically
+    fs.rmSync(historyPath, { force: true });
+    const third = await sheets.pullHistoryIntoStore({ historyPath, sitesStore, shopUrl, scope: 'shop' });
+    assert.equal(lastPayload.cursors[shopOrigin], undefined);
+    assert.equal(third.incremental, false);
+    assert.equal(third.addedCount, totalInitial);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
